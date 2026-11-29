@@ -430,14 +430,233 @@ async def run_transfer(
         keep   = True
         chunks = 0
         # Telegram pacing protects actual delivery calls. Duplicate-only
-        # chunks never contact Telegram and must not inherit send delays.
+        # batches never contact Telegram and must not inherit send delays.
         delivery_chunks = 0
         speed  = current_speed
         ledger_ok = True   # False once a sent file could not be ledgered
 
-        while keep and count < total:
-            qf = ({"_id": {"$gt": last_id}}
-                  if cursor_mode == "keyset" and last_id is not None else {})
+        # Album fill: fresh documents from successive batches wait here until
+        # ten are ready, so a catch-up where most files are already sent still
+        # posts full albums. Each entry keeps the resume point of the batch it
+        # came from; the saved cursor never moves past an unsent document.
+        pending: list = []          # [(doc, (scan_offset, scan_key)), ...] in source order
+        scan_key = last_id          # keyset fetch position (offset mode uses scan_offset)
+        pending_fids: set = set()   # file_ids queued this run, so a repeated row is not sent twice
+
+        def _resume_point():
+            return pending[0][1] if pending else (scan_offset, scan_key)
+
+        async def _save_resume():
+            off, key = _resume_point()
+            await save_state(
+                state_db,
+                key if cursor_mode == "keyset" else None,
+                offset=off,
+                mode=cursor_mode,
+            )
+
+        async def _deliver(chunk: list) -> bool | None:
+            """Send one album of fresh documents.
+
+            True: sent (or attempted), keep going. False: attempted, then stop.
+            None: stopped before anything was sent, so the album is still unsent."""
+            nonlocal keep, speed, current_speed, ledger_ok, sent_files, count
+            nonlocal status_text, chunks, delivery_chunks, last_ui_edit
+
+            # ── Pause gate ────────────────────────────────────────────────────
+            while cfg.paused_transfers.get(user_id):
+                await asyncio.sleep(1)
+                if not cfg.active_transfers.get(user_id):
+                    return None
+
+            # ── Stop check ────────────────────────────────────────────────────
+            if not cfg.active_transfers.get(user_id):
+                L.info(f"[XFER] Transfer stopped by user  count={count:,}  user={user_id}")
+                return None
+
+            speed = current_speed
+            media_group = [_make_media_item(doc) for doc in chunk]
+
+            try:
+                await worker.send_media_group(chat_id=target_id, media=media_group)
+                ledger_ok = await _record_sent(
+                    state_db, [get_file_id(d) for d in chunk], user_id) and ledger_ok
+                sent_files += len(chunk)
+                count  += len(chunk)
+
+            except FloodWait as fw:
+                current_speed = min(current_speed + 0.5, 6.0)
+                speed = current_speed
+                L.warning(f"[XFER] FloodWait {fw.value}s — speed bumped to "
+                           f"{current_speed}s  user={user_id}")
+                status_text = f"Telegram rate limit — retrying in {fw.value + 5}s"
+                await _edit_card(
+                    admin_app, admin_id, user_id, count, total,
+                    time.time() - transfer_start, len(failed_files),
+                    ui.TransferState.RUNNING, _snapshot())
+                await asyncio.sleep(fw.value + 5)
+                status_text = "Checking duplicates and delivering new files"
+
+                first_fid = get_file_id(chunk[0])
+                already_sent = bool(await filter_already_sent(state_db, [first_fid]))
+                if already_sent:
+                    L.info(f"[XFER] FloodWait retry skipped — original send succeeded  user={user_id}")
+                    sent_files += len(chunk)
+                    count  += len(chunk)
+                else:
+                    try:
+                        await worker.send_media_group(chat_id=target_id, media=media_group)
+                        ledger_ok = await _record_sent(
+                            state_db, [get_file_id(d) for d in chunk], user_id) and ledger_ok
+                        sent_files += len(chunk)
+                        count  += len(chunk)
+                        L.info(f"[XFER] FloodWait retry succeeded  user={user_id}")
+                    except Exception as re:
+                        for doc in chunk:
+                            failed_files.append(f"ID: {get_file_id(doc)} | {re}")
+                        count  += len(chunk)
+                        L.error(f"[XFER] FloodWait retry failed  err={re}  user={user_id}")
+
+            except Exception as batch_err:
+                # ── Session error: refresh then retry the whole album ──────────
+                _is_session_err = (
+                    isinstance(batch_err, AuthKeyDuplicated)
+                    or "AuthKeyDuplicated" in str(batch_err)
+                    or "SESSION_REVOKED"   in str(batch_err)
+                    or not worker.is_connected
+                )
+                _retry_ok = False
+                if _is_session_err:
+                    L.warning(
+                        f"[CONN] Session error detected — refreshing worker "
+                        f"before retry  err={batch_err}  user={user_id}")
+                    await _refresh_worker_session(worker, user_id)
+                    try:
+                        await worker.send_media_group(chat_id=target_id, media=media_group)
+                        ledger_ok = await _record_sent(
+                            state_db, [get_file_id(d) for d in chunk], user_id) and ledger_ok
+                        sent_files += len(chunk)
+                        count  += len(chunk)
+                        L.info(f"[CONN] Post-refresh retry succeeded  user={user_id}")
+                        _retry_ok = True
+                    except Exception as retry_err:
+                        L.warning(
+                            f"[CONN] Post-refresh retry failed — falling back to "
+                            f"individual sends  err={retry_err}  user={user_id}")
+
+                if not _retry_ok:
+                    L.warning(f"[XFER] Batch send failed — falling back to individual  "
+                               f"err={batch_err}  user={user_id}")
+                    for doc in chunk:
+                        try:
+                            await _send_single(worker, target_id, doc)
+                            ledger_ok = await _record_sent(
+                                state_db, [get_file_id(doc)], user_id) and ledger_ok
+                            sent_files += 1
+                        except FloodWait as fw:
+                            # _send_single already waited 3 times; honour the last
+                            # wait so the next doc is not sent while still limited.
+                            # Not ledgered, so the next /transfer retries it.
+                            current_speed = min(current_speed + 0.5, 6.0)
+                            speed = current_speed
+                            failed_files.append(f"ID: {get_file_id(doc)} | FloodWait {fw.value}s")
+                            L.warning(f"[XFER] FloodWait {fw.value}s on single send — waiting, "
+                                      f"speed {current_speed}s  id={get_file_id(doc)}  user={user_id}")
+                            await asyncio.sleep(fw.value + 5)
+                        except Exception as sub_e:
+                            failed_files.append(f"ID: {get_file_id(doc)} | {sub_e}")
+                            L.error(f"[XFER] Individual send failed  id={get_file_id(doc)}  "
+                                    f"err={sub_e}  user={user_id}")
+                        count  += 1
+                        if not ledger_ok:
+                            break   # do not post more files the ledger cannot record
+
+            chunks += 1
+
+            if not ledger_ok:
+                # Files went out but the ledger rejected them. Stop instead of
+                # posting hours of untracked files; the IDs are in the log.
+                status_text = "Stopped: MongoDB ledger write failed — check the log"
+                return False
+
+            delivery_chunks += 1
+
+            # ── Console progress log ──────────────────────────────────────────
+            if chunks % 5 == 0:
+                pct      = (count / total * 100) if total else 0
+                _filled  = int(round(pct / 100 * 10))
+                _bar     = "■" * _filled + "□" * (10 - _filled)
+                progress_now = _snapshot()
+                _rate = progress_now["delivery_rate"]
+                if _rate > 0:
+                    _s = progress_now["eta_seconds"]
+                    _eta = (f"{_s/86400:.1f}d" if _s >= 86400
+                            else f"{_s/3600:.1f}h" if _s >= 3600
+                            else f"{_s/60:.0f}m")
+                else:
+                    _eta = "—"
+                _k = lambda n: f"{n/1000:.0f}k" if n >= 1000 else str(n)  # noqa: E731
+                L.info(
+                    f"[XFER] [{_bar}] {pct:.0f}% │ {_k(count)}/{_k(total)} │ "
+                    f"sent={_k(sent_files)}/{_k(send_total)} │ "
+                    f"ETA: {_eta} │ Rate: {_rate * 60:.1f}/min  user={user_id}")
+
+            # ── Persist resume cursor every 10 albums ─────────────────────────
+            if chunks % 10 == 0:
+                await _save_resume()
+
+            # ── Throttled Telegram card edit (every 15 s) ─────────────────────
+            now_t = time.time()
+            progress_now = _snapshot(now_t)
+            if now_t - last_ui_edit >= _UI_EDIT_INTERVAL:
+                await _edit_card(admin_app, admin_id, user_id,
+                                 count, total, now_t - transfer_start,
+                                 len(failed_files), ui.TransferState.RUNNING,
+                                 progress_now)
+                last_ui_edit = now_t   # advance timer regardless of edit result
+
+            # ── Telegram pacing (delivery albums only) ────────────────────────
+            jitter = random.uniform(-0.5, 1.2)
+            await asyncio.sleep(max(0.5, speed + jitter))
+
+            # Cool only after 500 actual delivery attempts.
+            if delivery_chunks % 500 == 0:
+                break_secs = random.randint(30, 60)
+                L.info(
+                    f"💤 [STEALTH] Taking a {break_secs}s micro-cooling break "
+                    f"to protect account health…  delivery_chunks={delivery_chunks}  "
+                    f"user={user_id}")
+                status_text = f"Account-safety cooling break — {break_secs}s"
+                await _edit_card(
+                    admin_app, admin_id, user_id, count, total,
+                    time.time() - transfer_start, len(failed_files),
+                    ui.TransferState.RUNNING, _snapshot())
+                await asyncio.sleep(break_secs)
+                status_text = "Checking duplicates and delivering new files"
+            return True
+
+        async def _flush(final: bool) -> None:
+            """Send full albums from pending (and the remainder when final)."""
+            nonlocal keep
+            while keep and (len(pending) >= ALBUM or (final and pending)):
+                album = [doc for doc, _ in pending[:ALBUM]]
+                result = await _deliver(album)
+                if result is not None:      # attempted: never resend it this run
+                    del pending[:len(album)]
+                if not result:
+                    keep = False
+
+        while keep and count + len(pending) < total:
+            # ── Pause / stop gate (also covers long duplicate-only scans) ────
+            while cfg.paused_transfers.get(user_id) and cfg.active_transfers.get(user_id):
+                await asyncio.sleep(1)
+            if not cfg.active_transfers.get(user_id):
+                L.info(f"[XFER] Transfer stopped by user  count={count:,}  user={user_id}")
+                keep = False
+                break
+
+            qf = ({"_id": {"$gt": scan_key}}
+                  if cursor_mode == "keyset" and scan_key is not None else {})
 
             # ── Resilient batch fetch ────────────────────────────────────────
             fetch_attempt = 0
@@ -475,10 +694,15 @@ async def run_transfer(
             if not keep or not batch:
                 break
 
+            batch_point = (scan_offset, scan_key)   # where a resume re-finds this batch
+            # Offset advances by source documents, including malformed rows,
+            # so a bad row cannot trap the scan in a loop.
+            if cursor_mode == "offset":
+                scan_offset += len(batch)
+            else:
+                scan_key = batch[-1]["_id"]
+
             # ── Batch dedup: two $in queries for the whole fetched batch ─────
-            # (up to 1000 docs) instead of up to two find_one round-trips per
-            # document — this is the difference between ~2 DB calls and ~2000
-            # DB calls per batch at scale.
             valid_batch = [doc for doc in batch if get_file_id(doc)]
             invalid_count = len(batch) - len(valid_batch)
             if invalid_count:
@@ -486,258 +710,43 @@ async def run_transfer(
                 count += invalid_count
                 skipped_files += invalid_count
                 send_total = max(sent_files + len(failed_files), send_total - invalid_count)
-            if not valid_batch:
-                if cursor_mode == "offset":
-                    scan_offset += len(batch)
-                else:
-                    last_id = batch[-1]["_id"]
-                await save_state(
-                    state_db,
-                    last_id if cursor_mode == "keyset" else None,
-                    offset=scan_offset,
-                    mode=cursor_mode,
-                )
-                continue
-            batch_file_ids = [get_file_id(doc) for doc in valid_batch]
-            already_sent_set = await filter_already_sent(state_db, batch_file_ids)
-
-            for i in range(0, len(valid_batch), ALBUM):
-                chunk = valid_batch[i:i + ALBUM]
-
-                # ── Pause gate ────────────────────────────────────────────────
-                while cfg.paused_transfers.get(user_id):
-                    await asyncio.sleep(1)
-                    if not cfg.active_transfers.get(user_id):
-                        keep = False
-                        break
-                if not keep:
-                    break
-
-                # ── Stop check ────────────────────────────────────────────────
-                if not cfg.active_transfers.get(user_id):
-                    L.info(f"[XFER] Transfer stopped by user  count={count:,}  user={user_id}")
-                    keep = False
-                    break
-
-                speed = current_speed
-
-                # ── Duplicate filter (membership check against the batch-level
-                # dedup sets computed once above — no per-document DB calls) ──
-                fresh       = []
-                skipped_ids = []
-                for doc in chunk:
+            if valid_batch:
+                already_sent_set = await filter_already_sent(
+                    state_db, [get_file_id(doc) for doc in valid_batch])
+                dups = 0
+                for doc in valid_batch:
                     fid = get_file_id(doc)
-                    if fid in already_sent_set:
-                        skipped_ids.append(fid)
+                    if fid in already_sent_set or fid in pending_fids:
+                        dups += 1
                         continue
-                    fresh.append(doc)
+                    pending_fids.add(fid)
+                    pending.append((doc, batch_point))
+                if dups:
+                    L.info(f"[XFER] Skipped {dups} duplicate(s)  user={user_id}")
+                    skipped_files += dups
+                    count += dups
 
-                skipped = len(skipped_ids)
-                if skipped:
-                    L.info(f"[XFER] Skipped {skipped} duplicate(s)  user={user_id}")
-                    skipped_files += skipped
+            # A short batch means the scan reached the end: send the remainder too.
+            await _flush(final=len(batch) < BATCH)
+            if not ledger_ok:
+                keep = False
+            await _save_resume()
 
-                has_fresh = bool(fresh)
-                if not fresh:
-                    count   += skipped
-                    last_id = chunk[-1]["_id"]
-                    chunks  += 1
-                else:
-                    chunk      = fresh
-                    media_group = [_make_media_item(doc) for doc in chunk]
+            # Keep the card moving while only duplicates are being skipped.
+            now_t = time.time()
+            if now_t - last_ui_edit >= _UI_EDIT_INTERVAL:
+                await _edit_card(admin_app, admin_id, user_id,
+                                 count, total, now_t - transfer_start,
+                                 len(failed_files), ui.TransferState.RUNNING,
+                                 _snapshot(now_t))
+                last_ui_edit = now_t
 
-                    try:
-                        await worker.send_media_group(chat_id=target_id, media=media_group)
-                        ledger_ok = await _record_sent(
-                            state_db, [get_file_id(d) for d in chunk], user_id) and ledger_ok
-                        sent_files += len(chunk)
-                        count  += len(chunk) + skipped
-                        last_id = chunk[-1]["_id"]
-
-                    except FloodWait as fw:
-                        current_speed = min(current_speed + 0.5, 6.0)
-                        speed = current_speed
-                        L.warning(f"[XFER] FloodWait {fw.value}s — speed bumped to "
-                                   f"{current_speed}s  user={user_id}")
-                        status_text = f"Telegram rate limit — retrying in {fw.value + 5}s"
-                        await _edit_card(
-                            admin_app, admin_id, user_id, count, total,
-                            time.time() - transfer_start, len(failed_files),
-                            ui.TransferState.RUNNING, _snapshot())
-                        await asyncio.sleep(fw.value + 5)
-                        status_text = "Checking duplicates and delivering new files"
-
-                        first_fid = get_file_id(chunk[0])
-                        already_sent = bool(await filter_already_sent(state_db, [first_fid]))
-                        if already_sent:
-                            L.info(f"[XFER] FloodWait retry skipped — original send succeeded  user={user_id}")
-                            sent_files += len(chunk)
-                            count  += len(chunk) + skipped
-                            last_id = chunk[-1]["_id"]
-                        else:
-                            try:
-                                await worker.send_media_group(chat_id=target_id, media=media_group)
-                                ledger_ok = await _record_sent(
-                                    state_db, [get_file_id(d) for d in chunk], user_id) and ledger_ok
-                                sent_files += len(chunk)
-                                count  += len(chunk) + skipped
-                                last_id = chunk[-1]["_id"]
-                                L.info(f"[XFER] FloodWait retry succeeded  user={user_id}")
-                            except Exception as re:
-                                for doc in chunk:
-                                    failed_files.append(f"ID: {get_file_id(doc)} | {re}")
-                                count  += len(chunk) + skipped
-                                last_id = chunk[-1]["_id"]
-                                L.error(f"[XFER] FloodWait retry failed  err={re}  user={user_id}")
-
-                    except Exception as batch_err:
-                        # ── Session error: refresh then retry the whole album ──
-                        _is_session_err = (
-                            isinstance(batch_err, AuthKeyDuplicated)
-                            or "AuthKeyDuplicated" in str(batch_err)
-                            or "SESSION_REVOKED"   in str(batch_err)
-                            or not worker.is_connected
-                        )
-                        _retry_ok = False
-                        if _is_session_err:
-                            L.warning(
-                                f"[CONN] Session error detected — refreshing worker "
-                                f"before retry  err={batch_err}  user={user_id}")
-                            await _refresh_worker_session(worker, user_id)
-                            try:
-                                await worker.send_media_group(chat_id=target_id, media=media_group)
-                                ledger_ok = await _record_sent(
-                                    state_db, [get_file_id(d) for d in chunk], user_id) and ledger_ok
-                                sent_files += len(chunk)
-                                count  += len(chunk) + skipped
-                                last_id = chunk[-1]["_id"]
-                                L.info(f"[CONN] Post-refresh retry succeeded  user={user_id}")
-                                _retry_ok = True
-                            except Exception as retry_err:
-                                L.warning(
-                                    f"[CONN] Post-refresh retry failed — falling back to "
-                                    f"individual sends  err={retry_err}  user={user_id}")
-
-                        if not _retry_ok:
-                            L.warning(f"[XFER] Batch send failed — falling back to individual  "
-                                       f"err={batch_err}  user={user_id}")
-                            for doc in chunk:
-                                try:
-                                    await _send_single(worker, target_id, doc)
-                                    ledger_ok = await _record_sent(
-                                        state_db, [get_file_id(doc)], user_id) and ledger_ok
-                                    sent_files += 1
-                                except FloodWait as fw:
-                                    # _send_single already waited 3 times; honour the last
-                                    # wait so the next doc is not sent while still limited.
-                                    # Not ledgered, so the next /transfer retries it.
-                                    current_speed = min(current_speed + 0.5, 6.0)
-                                    speed = current_speed
-                                    failed_files.append(f"ID: {get_file_id(doc)} | FloodWait {fw.value}s")
-                                    L.warning(f"[XFER] FloodWait {fw.value}s on single send — waiting, "
-                                              f"speed {current_speed}s  id={get_file_id(doc)}  user={user_id}")
-                                    await asyncio.sleep(fw.value + 5)
-                                except Exception as sub_e:
-                                    failed_files.append(f"ID: {get_file_id(doc)} | {sub_e}")
-                                    L.error(f"[XFER] Individual send failed  id={get_file_id(doc)}  "
-                                            f"err={sub_e}  user={user_id}")
-                                count  += 1
-                                last_id = doc["_id"]
-                                if not ledger_ok:
-                                    break   # do not post more files the ledger cannot record
-                            count += skipped
-
-                    chunks += 1
-
-                if not ledger_ok:
-                    # Files went out but the ledger rejected them. Stop instead of
-                    # posting hours of untracked files; the IDs are in the log.
-                    status_text = "Stopped: MongoDB ledger write failed — check the log"
-                    keep = False
-                    break
-
-                if has_fresh:
-                    delivery_chunks += 1
-
-                # ── Console progress log ──────────────────────────────────────
-                if chunks % 5 == 0:
-                    pct      = (count / total * 100) if total else 0
-                    _filled  = int(round(pct / 100 * 10))
-                    _bar     = "■" * _filled + "□" * (10 - _filled)
-                    progress_now = _snapshot()
-                    _rate = progress_now["delivery_rate"]
-                    if _rate > 0:
-                        _s = progress_now["eta_seconds"]
-                        _eta = (f"{_s/86400:.1f}d" if _s >= 86400
-                                else f"{_s/3600:.1f}h" if _s >= 3600
-                                else f"{_s/60:.0f}m")
-                    else:
-                        _eta = "—"
-                    _k = lambda n: f"{n/1000:.0f}k" if n >= 1000 else str(n)
-                    L.info(
-                        f"[XFER] [{_bar}] {pct:.0f}% │ {_k(count)}/{_k(total)} │ "
-                        f"sent={_k(sent_files)}/{_k(send_total)} │ "
-                        f"ETA: {_eta} │ Rate: {_rate * 60:.1f}/min  user={user_id}")
-
-                if cursor_mode == "offset":
-                    # Offset advances by source documents, including malformed
-                    # rows, so a bad row cannot trap the scan in a loop.
-                    scan_offset += len(batch) if i + ALBUM >= len(valid_batch) else 0
-
-                # ── Persist resume cursor every 10 chunks ─────────────────────
-                if chunks % 10 == 0:
-                    await save_state(
-                        state_db,
-                        last_id if cursor_mode == "keyset" else None,
-                        offset=scan_offset,
-                        mode=cursor_mode,
-                    )
-
-                # ── Live progress snapshot (for callback handlers) ─────────────
-                now_t       = time.time()
-                elapsed_now = now_t - transfer_start
-                progress_now = _snapshot(now_t)
-
-                # ── Throttled Telegram card edit (every 15 s) ─────────────────
-                if now_t - last_ui_edit >= _UI_EDIT_INTERVAL:
-                    await _edit_card(admin_app, admin_id, user_id,
-                                     count, total, elapsed_now,
-                                     len(failed_files), ui.TransferState.RUNNING,
-                                     progress_now)
-                    last_ui_edit = now_t   # advance timer regardless of edit result
-
-                # ── Telegram pacing (delivery chunks only) ────────────────────
-                # Duplicate-only chunks perform MongoDB membership checks but
-                # make no Telegram API calls, so delaying them cannot protect
-                # the account and makes resume scans unnecessarily slow.
-                if has_fresh:
-                    jitter = random.uniform(-0.5, 1.2)
-                    await asyncio.sleep(max(0.5, speed + jitter))
-
-                    # Cool only after 500 actual delivery attempts. Counting
-                    # duplicate scans here previously added minute-long pauses
-                    # while the bot was not sending anything.
-                    if delivery_chunks % 500 == 0:
-                        break_secs = random.randint(30, 60)
-                        L.info(
-                            f"💤 [STEALTH] Taking a {break_secs}s micro-cooling break "
-                            f"to protect account health…  delivery_chunks={delivery_chunks}  "
-                            f"user={user_id}")
-                        status_text = f"Account-safety cooling break — {break_secs}s"
-                        await _edit_card(
-                            admin_app, admin_id, user_id, count, total,
-                            time.time() - transfer_start, len(failed_files),
-                            ui.TransferState.RUNNING, _snapshot())
-                        await asyncio.sleep(break_secs)
-                        status_text = "Checking duplicates and delivering new files"
+        # Last batch was exactly BATCH long or the estimate ran out: send what is left.
+        if keep and pending:
+            await _flush(final=True)
 
         # ── Save final cursor ────────────────────────────────────────────────
-        await save_state(
-            state_db,
-            last_id if cursor_mode == "keyset" else None,
-            offset=scan_offset,
-            mode=cursor_mode,
-        )
+        await _save_resume()
 
         elapsed_final = time.time() - transfer_start
 
