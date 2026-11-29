@@ -130,6 +130,17 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+### Profile picture
+
+<img src="assets/avatar/zev_transfer_preview.gif" alt="Animated Zev MongoDB Transfer badge" width="120" align="right">
+
+The bot's badge is drawn in code: no image editor or Pillow needed. `tools/make_avatar.py` (numpy and ffmpeg) writes `assets/avatar/`:
+a 2048 px still for the bot's profile photo, an 800x800 four-second MP4 loop (it works as a channel photo, but Telegram only takes stills for bots), a GIF preview, and a size check at 160 and 40 px.
+
+```bash
+python tools/make_avatar.py
+```
+
 ## Licence
 
 [MIT](LICENSE)
