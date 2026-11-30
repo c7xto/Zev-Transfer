@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/banner.svg" alt="Zev MongoDB Transfer" width="900"></p>
+<p align="center"><img src="assets/banner.svg" alt="Zev Transfer" width="900"></p>
 
 <p align="center"><b>Copy the Telegram files listed in your MongoDB into your own channel, and keep it up to date.</b></p>
 
@@ -27,7 +27,7 @@
 
 ```mermaid
 flowchart LR
-    A[(Your MongoDB<br>file list)] -->|file IDs| B[Zev MongoDB Transfer]
+    A[(Your MongoDB<br>file list)] -->|file IDs| B[Zev Transfer]
     B -->|sends through| C[Your sender bot]
     C --> D[Your Telegram channel]
     B -. remembers what was sent .-> E[(Sent history)]
@@ -132,14 +132,10 @@ pytest -q
 
 ### Profile picture
 
-<img src="assets/avatar/zev_transfer_preview.gif" alt="Animated Zev MongoDB Transfer badge" width="120" align="right">
+<img src="assets/avatar/zev_transfer_preview.gif" alt="Animated Zev Transfer logo" width="120" align="right">
 
-The bot's badge is drawn in code: no image editor or Pillow needed. `tools/make_avatar.py` (numpy and ffmpeg) writes `assets/avatar/`:
-a 2048 px still for the bot's profile photo, an 800x800 four-second MP4 loop (it works as a channel photo, but Telegram only takes stills for bots), a GIF preview, and a size check at 160 and 40 px.
-
-```bash
-python tools/make_avatar.py
-```
+`assets/avatar/` holds the bot's picture: a 1280 px still, the 800x800 five-second animation, and a GIF preview.
+BotFather's `/setuserpic` only takes the still. The animated version has to be uploaded by the bot's owner through the Telegram API (`photos.uploadProfilePhoto` with `bot` and `video`).
 
 ## Licence
 

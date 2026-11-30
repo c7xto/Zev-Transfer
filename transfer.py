@@ -373,7 +373,7 @@ async def run_transfer(
         target = str(user_cfg["target"])
         target_id = await target_resolve.resolve_target_chat_id(worker, target)
 
-        test = await worker.send_message(target_id, "🔄 C7 › Connection Test")
+        test = await worker.send_message(target_id, f"🔄 {ui.BRAND} · connection test")
         await test.delete()
         L.info(f"[XFER] Pre-flight passed  target={target_id}  user={user_id}")
         status_text = "Loading collection and saved progress"
@@ -767,11 +767,11 @@ async def run_transfer(
             try:
                 await admin_app.send_message(
                     admin_id,
-                    f"✅ **Transfer Complete**\n"
-                    f"📤 Sent now › `{sent_files:,}`\n"
-                    f"⏭ Skipped › `{skipped_files:,}`\n"
-                    f"❌ Failed › `{len(failed_files)}`\n"
-                    f"⏱ Elapsed › `{ui._fmt_elapsed(elapsed_final)}`")
+                    f"✅ **{ui.small_caps('Transfer done')}**\n"
+                    f"Sent: **{sent_files:,}**\n"
+                    f"Already in channel: **{skipped_files:,}**\n"
+                    f"Problems: **{len(failed_files):,}**\n"
+                    f"Took: **{ui._fmt_elapsed(elapsed_final)}**")
             except Exception:
                 pass
 
@@ -815,11 +815,12 @@ async def run_transfer(
         if failed_files:
             L.warning(f"[XFER] Sending diagnostics  failed_count={len(failed_files)}  user={user_id}")
             f_obj = io.BytesIO("\n".join(failed_files).encode())
-            f_obj.name = "C7_Failed_Transfers.txt"
+            f_obj.name = "Zev_Transfer_not_sent.txt"
             try:
                 await admin_app.send_document(
                     admin_id,
                     document=f_obj,
-                    caption="⚠️ **C7 Diagnostics** — Failed transfers")
+                    caption=f"⚠️ **{ui.small_caps('Files that could not be sent')}**\n"
+                            "A new transfer will try them again.")
             except Exception:
                 pass

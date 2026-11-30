@@ -82,7 +82,7 @@ from user_db import (
 )
 
 # ── Parent bot client ─────────────────────────────────────────────────────────
-# This single Pyrogram client is the public-facing C7 MDTransfer Bot.
+# This single Pyrogram client is the public-facing Zev Transfer bot.
 # Per-user worker clients are managed in cfg.active_workers.
 app = Client(
     "C7_ParentBot",

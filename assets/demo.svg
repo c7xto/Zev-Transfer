@@ -1,5 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="760" height="470" viewBox="0 0 760 470" role="img" aria-label="Example: the home screen, a transfer filling up to 100 percent, then live sync turning on">
   <defs>
+    <linearGradient id="zev" gradientUnits="userSpaceOnUse" x1="0" y1="380" x2="0" y2="700"><stop offset="0" stop-color="#f83656"/><stop offset="1" stop-color="#c81034"/></linearGradient>
     <style>
       text{font-family:"Segoe UI",Helvetica,Arial,sans-serif;fill:#e2e8f0}
       .h{font-size:17px;font-weight:700}
@@ -28,14 +29,15 @@
   <rect width="760" height="470" rx="18" fill="#0e1621"/>
   <rect x="0" y="0" width="760" height="52" rx="18" fill="#17212b"/>
   <rect x="0" y="34" width="760" height="18" fill="#17212b"/>
-  <circle cx="40" cy="26" r="15" fill="#229ed9"/>
-  <text x="66" y="23" class="t" style="font-weight:600">Zev MongoDB Transfer</text>
+  <circle cx="40" cy="26" r="17" fill="#000"/>
+  <g transform="translate(40 26) scale(.0245) translate(-640 -540)" fill="none" stroke="url(#zev)" stroke-width="90" stroke-linecap="round" stroke-linejoin="round"><path d="M140.5 425H397L140.5 655H397"/><path stroke-width="54" d="M525 540H755"/><path d="M755 540A115 115 0 1 0 660 653.3"/><path d="M883.5 425L1011.5 655L1139.5 425"/></g>
+  <text x="66" y="23" class="t" style="font-weight:600">Zev Transfer</text>
   <text x="66" y="40" class="m">bot</text>
 
   <!-- Scene 1: home -->
   <g class="scene s1">
     <rect x="150" y="76" width="460" height="300" rx="14" fill="#182533"/>
-    <text x="172" y="106" class="h">🗄 Zev MongoDB Transfer</text>
+    <text x="172" y="106" class="h">🗄 Zev Transfer</text>
     <text x="172" y="130" class="m">480 ꜰɪʟᴇs sᴛɪʟʟ ᴛᴏ sᴇɴᴅ</text>
     <text x="172" y="164" class="t">📦 In database: 12,480</text>
     <text x="172" y="188" class="t">✅ Sent to channel: 12,000</text>

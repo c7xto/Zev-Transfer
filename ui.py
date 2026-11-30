@@ -14,7 +14,7 @@ from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 import config as cfg
 
-BRAND = "Zev MongoDB Transfer"
+BRAND = "Zev Transfer"
 
 GO, NAV, RED = ButtonStyle.SUCCESS, ButtonStyle.PRIMARY, ButtonStyle.DANGER
 
