@@ -61,8 +61,8 @@ Older command names (`/transfer`, `/monitor`, `/stats`, `/config`, `/wipe`…) s
 ## Install
 
 ```bash
-git clone https://github.com/c7xto/Zev-MongoDB-Transfer.git
-cd Zev-MongoDB-Transfer
+git clone https://github.com/c7xto/Zev-Transfer.git
+cd Zev-Transfer
 pip install -r requirements.txt
 cp .env.example .env      # then fill it in
 python mdb.py
