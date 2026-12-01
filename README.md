@@ -78,6 +78,8 @@ Fill in `.env`:
 | `ADMIN_ID` | no | Your Telegram user ID, which shows the admin screen |
 | `STATE_MONGO_URI` | no | A separate database for the sent history (defaults to `MONGO_URI`) |
 | `ENCRYPTION_KEY` | no | Needed only for "Check channel first" |
+| `BOT_NAME` | no | Name shown in the bot (default `Zev Transfer`) |
+| `CONTACT_LINK` | no | Your @username or a link for the Contact button (default: the author, `@meencurry`). Set it to yours |
 | `PORT` | no | Health check port (default 8080) |
 
 Then open your bot in Telegram, send `/setup`, and follow the 3 steps: **sender bot → database → channel**.
@@ -136,6 +138,10 @@ pytest -q
 
 `assets/avatar/` holds the bot's picture: a 1280 px still, the 800x800 five-second animation, and a GIF preview.
 BotFather's `/setuserpic` only takes the still. The animated version has to be uploaded by the bot's owner through the Telegram API (`photos.uploadProfilePhoto` with `bot` and `video`).
+
+## Contact
+
+Made by **Zev Movies**. Questions, bugs or ideas: [@meencurry](https://t.me/meencurry) on Telegram.
 
 ## Licence
 

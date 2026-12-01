@@ -129,7 +129,7 @@ async def _check_screens(rec):
         if markup is not None:
             for row in markup.inline_keyboard:
                 for b in row:
-                    assert mdb._resolve_cb_handler(b.callback_data) is not mdb._cb_unknown, b.callback_data
+                    assert b.url or mdb._resolve_cb_handler(b.callback_data) is not mdb._cb_unknown, b.callback_data
 
 
 ALL_BUTTONS = sorted(set(mdb._CB_EXACT_HANDLERS) | {

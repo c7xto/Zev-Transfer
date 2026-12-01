@@ -7,6 +7,7 @@ Button colours: green = main action, blue = navigation, red = erases or stops.
 from __future__ import annotations
 
 import math
+import os
 from enum import Enum
 
 from pyrogram.enums import ButtonStyle
@@ -14,7 +15,15 @@ from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 import config as cfg
 
-BRAND = "Zev Transfer"
+BRAND = os.getenv("BOT_NAME", "").strip() or "Zev Transfer"
+
+def contact_url(value: str) -> str:
+    """A @username or a full link, as a button URL."""
+    return value if value.startswith("http") else "https://t.me/" + value.lstrip("@")
+
+
+# Change it in your .env so people reach you and not the author.
+CONTACT_URL = contact_url(os.getenv("CONTACT_LINK", "").strip() or "https://t.me/meencurry")
 
 GO, NAV, RED = ButtonStyle.SUCCESS, ButtonStyle.PRIMARY, ButtonStyle.DANGER
 
@@ -294,7 +303,7 @@ def home_menu(user_id: int) -> InlineKeyboardMarkup:
         [_btn("🟢 Live sync: on — tap to turn off", "monitor_stop", RED)
          if _monitor_on(user_id) else _btn("⚪ Live sync: off — tap to turn on", "monitor_start", GO)],
         [_btn("🔄 Refresh", "go_home", NAV), _btn("⚙️ Settings", "settings_menu", NAV)],
-        [_btn("❓ Help", "help_1", NAV)],
+        [_btn("❓ Help", "help_1", NAV), InlineKeyboardButton("✉️ Contact", url=CONTACT_URL)],
     ]
     if busy:
         rows.append([_btn("⏹ Stop everything", "ctrl_stop", RED)])
@@ -476,4 +485,5 @@ HELP_PAGES = {
 
 
 def help_nav(page_key: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[_btn("🏠 Home", "go_home", NAV)]])
+    return InlineKeyboardMarkup([[_btn("🏠 Home", "go_home", NAV),
+                                  InlineKeyboardButton("✉️ Contact", url=CONTACT_URL)]])

@@ -29,6 +29,8 @@ def test_every_button_has_a_handler_and_fits_telegram_limit():
     for board in _all_keyboards():
         for row in board.inline_keyboard:
             for button in row:
+                if button.url:
+                    continue
                 data = button.callback_data
                 assert len(data.encode()) <= 64, data
                 assert mdb._resolve_cb_handler(data) is not mdb._cb_unknown, data
