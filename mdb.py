@@ -460,6 +460,7 @@ async def _msg_handler_inner(client: Client, message: Message) -> None:
         if cfg.active_monitors.get(user_id) or _task_running(user_id, "monitor"):
             cfg.active_monitors.pop(user_id, None)
             _cancel_task(user_id, "monitor")
+            await _remember_monitor(user_id, False)
             return await message.reply("⏹ **Turning off live sync.**")
         if _cancel_task(user_id, "prescan"):
             return await message.reply("⏹ **Stopping the channel check.**")
@@ -485,6 +486,7 @@ async def _msg_handler_inner(client: Client, message: Message) -> None:
         if busy:
             return await message.reply(f"⚠️ Stop {busy} first.")
         _track_task(_launch_monitor(user), user_id, "monitor")
+        await _remember_monitor(user_id, True)
         await message.reply("🟢 **Turning on live sync…** A status card will appear below.")
 
     # /wipe
@@ -775,6 +777,7 @@ async def _cb_ctrl_stop(client, query, user, user_id, data, answer):
     if monitor_running:
         cfg.active_monitors.pop(user_id, None)
         _cancel_task(user_id, "monitor")
+        await _remember_monitor(user_id, False)
         stopped.append("live sync")
     if prescan_running:
         _cancel_task(user_id, "prescan")
@@ -845,6 +848,7 @@ async def _cb_monitor_start(client, query, user, user_id, data, answer):
     if busy:
         return await answer(f"⚠️ Stop {busy} first.", alert=True)
     _track_task(_launch_monitor(user), user_id, "monitor")
+    await _remember_monitor(user_id, True)
     await answer("Turning on live sync…")
 
 
@@ -853,6 +857,7 @@ async def _cb_monitor_stop(client, query, user, user_id, data, answer):
         return await answer("Live sync is already off.", alert=True)
     cfg.active_monitors.pop(user_id, None)
     _cancel_task(user_id, "monitor")
+    await _remember_monitor(user_id, False)
     await answer("Turning off live sync…")
 
 
@@ -1092,6 +1097,15 @@ def _cancel_task(user_id: int, kind: str) -> bool:
         return False
     task.cancel()
     return True
+
+
+async def _remember_monitor(user_id: int, on: bool) -> None:
+    """Save whether the user wants live sync on, so a restart can turn it back on.
+    Only explicit user on/off changes it: a crash or shutdown leaves it as it was."""
+    try:
+        await update_user_field(user_id, "monitor_on", on)
+    except Exception as e:
+        cfg.logger.warning(f"[MON] Could not save the live sync setting  user={user_id}  err={e}")
 
 
 def _blocking_operation(user_id: int) -> str | None:
@@ -1379,14 +1393,22 @@ async def _boot_auto_resume() -> None:
             state_db = await _get_state_db(user)
             state = await load_state(state_db)
             if not state.get("last_id") and not state.get("offset"):
+                if user.get("monitor_on"):
+                    # Live sync was on before the restart: turn it back on. It
+                    # resumes from its saved checkpoint, so the downtime is covered.
+                    cfg.logger.info(f"[BOOT] Turning live sync back on  user={user_id}")
+                    _track_task(_launch_monitor(user), user_id, "monitor")
+                    await asyncio.sleep(1)
                 continue
 
             cfg.logger.info(f"[SYSTEM] ⏳ Waiting for user decision on auto-resume user={user_id}")
+            monitor_note = ("\n\nLive sync was on. Turn it back on when the transfer is done."
+                            if user.get("monitor_on") else "")
             await app.send_message(
                 user_id,
                 f"⚠️ **{ui.small_caps('A transfer was cut off')}**\n\n"
                 "The bot restarted before the last transfer finished. "
-                "What should it do?",
+                f"What should it do?{monitor_note}",
                 reply_markup=ui.resume_prompt_menu(user_id))
             prompted += 1
             await asyncio.sleep(1)   # stagger DMs to avoid Telegram flood limits

@@ -461,7 +461,7 @@ async def run_transfer(
             True: sent (or attempted), keep going. False: attempted, then stop.
             None: stopped before anything was sent, so the album is still unsent."""
             nonlocal keep, speed, current_speed, ledger_ok, sent_files, count
-            nonlocal status_text, chunks, delivery_chunks, last_ui_edit
+            nonlocal status_text, chunks, delivery_chunks, last_ui_edit, skipped_files
 
             # ── Pause gate ────────────────────────────────────────────────────
             while cfg.paused_transfers.get(user_id):
@@ -547,7 +547,20 @@ async def run_transfer(
                 if not _retry_ok:
                     L.warning(f"[XFER] Batch send failed — falling back to individual  "
                                f"err={batch_err}  user={user_id}")
+                    # A file the ledger already has (e.g. a retry above that went
+                    # through) must not be posted again one by one.
+                    try:
+                        ledgered = await filter_already_sent(
+                            state_db, [get_file_id(d) for d in chunk])
+                    except Exception as le:
+                        ledgered = set()   # same as before this check existed
+                        L.warning(f"[XFER] Ledger check before single sends failed  "
+                                  f"err={le}  user={user_id}")
                     for doc in chunk:
+                        if get_file_id(doc) in ledgered:
+                            skipped_files += 1
+                            count += 1
+                            continue
                         try:
                             await _send_single(worker, target_id, doc)
                             ledger_ok = await _record_sent(
@@ -643,6 +656,9 @@ async def run_transfer(
                 result = await _deliver(album)
                 if result is not None:      # attempted: never resend it this run
                     del pending[:len(album)]
+                    # Sent files are in the ledger now, which catches repeats, so
+                    # the set only needs the queued ones (keeps memory flat).
+                    pending_fids.difference_update(get_file_id(d) for d in album)
                 if not result:
                     keep = False
 
@@ -664,6 +680,8 @@ async def run_transfer(
             while True:
                 try:
                     cursor = col.find(qf, SOURCE_PROJECTION).sort("_id", 1)
+                    # Known risk: offset mode can skip a row if earlier _ids are
+                    # inserted or deleted mid-run; the ledger still prevents repeats.
                     if cursor_mode == "offset":
                         cursor = cursor.skip(scan_offset)
                     batch = await cursor.limit(BATCH).to_list(length=BATCH)

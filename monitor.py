@@ -24,6 +24,24 @@ from user_db import (
 
 L = cfg.logger
 _UI_EDIT_INTERVAL = 10.0
+_FAIL_DM_INTERVAL = 600.0   # at most one "files not posted" message per 10 min
+
+
+async def _notify(admin_app: Client, user_id: int, text: str, markup=None) -> None:
+    """Best-effort direct message to the owner."""
+    try:
+        await admin_app.send_message(user_id, text, reply_markup=markup)
+    except Exception as e:
+        L.warning(f"[MON] Could not message the owner  err={e}  user={user_id}")
+
+
+def _not_posted_text(names: list[str]) -> str:
+    shown = "\n".join(f"• `{ui._plain(n)[:60]}`" for n in names[:5])
+    more = f"\n…and {len(names) - 5} more" if len(names) > 5 else ""
+    return (f"⚠️ **{ui.small_caps('Live sync could not post')} {len(names)} "
+            f"{'file' if len(names) == 1 else 'files'}**\n\n{shown}{more}\n\n"
+            "They are not marked as sent. Turn off live sync, then tap "
+            "**Send missing files** to post them.")
 
 
 async def _edit_status(admin_app: Client, user_id: int, progress: dict,
@@ -89,6 +107,16 @@ async def run_monitor(
 
     cfg.active_monitors[user_id] = True
     counters = {"sent": 0, "failed": 0}
+    unreported: list[str] = []      # failed file names not yet told to the owner
+    told: set = set()               # file_ids already reported (a replay can fail again)
+    last_fail_dm = -_FAIL_DM_INTERVAL
+
+    async def _report_failed(force: bool = False) -> None:
+        nonlocal last_fail_dm
+        if unreported and (force or time.monotonic() - last_fail_dm >= _FAIL_DM_INTERVAL):
+            await _notify(admin_app, user_id, _not_posted_text(unreported))
+            unreported.clear()
+            last_fail_dm = time.monotonic()
     started_at = time.monotonic()
     terminal_state = "stopped"
     progress = {
@@ -246,6 +274,10 @@ async def run_monitor(
                             # Still limited after 3 waits: skip it (not ledgered, so a
                             # later /transfer recovers it) but honour the wait first.
                             counters["failed"] += 1
+                            if file_id not in told:
+                                told.add(file_id)
+                                unreported.append(str(caption))
+                            await _report_failed()
                             L.warning(f"[MON] FloodWait persisted — file skipped  "
                                       f"file_id={file_id}  wait={fw.value}s  user={user_id}")
                             await _edit_status(
@@ -257,6 +289,10 @@ async def run_monitor(
                             continue
                         except Exception as se:
                             counters["failed"] += 1
+                            if file_id not in told:
+                                told.add(file_id)
+                                unreported.append(str(caption))
+                            await _report_failed()
                             L.warning(f"[MON] Send failed  file_id={file_id}  "
                                       f"err={se}  user={user_id}")
                             await _edit_status(
@@ -269,6 +305,7 @@ async def run_monitor(
                         # Delivered and ledgered: count it before the checkpoint so a
                         # token-save hiccup cannot mislabel a delivered file as failed.
                         counters["sent"] += 1
+                        await _report_failed()
                         resume_token = next_token
                         try:
                             await save_monitor_resume_token(state_db, next_token)
@@ -300,6 +337,14 @@ async def run_monitor(
                     L.error(
                         f"[MON] Resume history expired; checkpoint cleared. "
                         f"Run a reconciliation transfer to recover the gap  user={user_id}")
+                    await _notify(
+                        admin_app, user_id,
+                        f"⚠️ **{ui.small_caps('Live sync lost its place')}**\n\n"
+                        "MongoDB no longer has the history from while live sync was "
+                        "offline, so files added in that time may be missing. Live sync "
+                        "carries on with new files.\n\nTo catch up, turn off live sync, "
+                        "tap **Send missing files**, then turn live sync back on.",
+                        ui.monitor_status_controls("running", user_id))
                 L.warning(f"[MON] Stream dropped — reconnecting in 5s  "
                            f"err={stream_err}  user={user_id}")
                 await _edit_status(
@@ -325,6 +370,7 @@ async def run_monitor(
         progress["error"] = str(e)
     finally:
         cfg.active_monitors.pop(user_id, None)
+        await _report_failed(force=True)
         L.info(f"[MON] Monitor stopped  sent={counters['sent']}  "
                f"failed={counters['failed']}  user={user_id}")
         final_status = ("Monitor stopped — checkpoint saved"

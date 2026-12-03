@@ -52,11 +52,17 @@ _load_dotenv()
 # exactly the kind of thing that gets forgotten.
 _MONGO_CRED_RE = re.compile(r"mongodb(\+srv)?://[^@\s]+@")
 _BOT_TOKEN_RE  = re.compile(r"\b\d{6,10}:[A-Za-z0-9_-]{30,40}\b")
+_API_HASH_RE   = re.compile(r"\b[0-9a-fA-F]{32}\b")
+_PHONE_RE      = re.compile(r"\+\d[\d ()-]{6,18}\d")
+_OTP_RE        = re.compile(r"(?i)\b(otp|phone_code|login code|password|2fa)(\W{1,3})\d{4,8}\b")
 
 
 def _redact_secrets(text: str) -> str:
     text = _MONGO_CRED_RE.sub(r"mongodb\1://***:***@", text)
     text = _BOT_TOKEN_RE.sub("[REDACTED_BOT_TOKEN]", text)
+    text = _API_HASH_RE.sub("[REDACTED_HASH]", text)
+    text = _PHONE_RE.sub("[REDACTED_PHONE]", text)
+    text = _OTP_RE.sub(r"\1\2[REDACTED]", text)
     return text
 
 
