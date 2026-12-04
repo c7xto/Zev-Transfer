@@ -371,12 +371,12 @@ async def run_transfer(
 
     L.info(f"[XFER] Transfer started  user={user_id}  speed={current_speed}s")
     save_resume = None     # set once the cursor helpers exist; used if a restart cancels us
-    cancelled = False
+    resume_later = False   # True: a restart cut us off, keep the marker for the next start
 
     try:
         # Running marker: if the process dies, the next start finds it and resumes.
         await set_transfer_marker(
-            state_db, running=True,
+            state_db, running=True, paused=False,
             card_msg_id=cfg.progress_msg_ids.get(user_id) or None)
         # ── Pre-flight: resolve target channel ────────────────────────────────
         L.info(f"[XFER] Running pre-flight checks  user={user_id}")
@@ -789,7 +789,8 @@ async def run_transfer(
         elapsed_final = time.time() - transfer_start
 
         # ── Transfer completed naturally ──────────────────────────────────────
-        if ledger_ok and cfg.active_transfers.get(user_id) and count >= total:
+        # (a restart clears active_transfers, but a run that reached the end is still done)
+        if ledger_ok and (cfg.active_transfers.get(user_id) or cfg.shutting_down) and count >= total:
             await clear_state(state_db)
             try:
                 await clear_channel_index(state_db)
@@ -816,19 +817,22 @@ async def run_transfer(
         # ── Stopped by /stop command (no button, so msg_id still present) ────
         # ── Sent files could not be ledgered (stopped during a DB outage) ────
         # Never clear_state here: the unrecorded IDs are in the log.
-        elif cfg.shutting_down:
-            # Cut off by a restart, not by the user: the marker stays set and the
-            # next start carries on from the saved place.
-            status_text = "The bot is restarting. This transfer carries on by itself when it is back."
-            await _edit_card(admin_app, admin_id, user_id,
-                             count, total, elapsed_final, len(failed_files), "restarting",
-                             _snapshot())
-            cfg.progress_msg_ids.pop(user_id, None)
-
         elif not ledger_ok:
             await _edit_card(admin_app, admin_id, user_id,
                              count, total, elapsed_final, len(failed_files), ui.TransferState.FAILED,
                              _snapshot())
+
+        elif cfg.shutting_down:
+            # Cut off by a restart, not by the user: the marker stays set and the
+            # next start carries on from the saved place (or asks, if it was paused).
+            resume_later = True
+            status_text = ("Paused. The bot is restarting; it will ask you what to do when it is back."
+                           if cfg.paused_transfers.get(user_id) else
+                           "The bot is restarting. This transfer carries on by itself when it is back.")
+            await _edit_card(admin_app, admin_id, user_id,
+                             count, total, elapsed_final, len(failed_files), "restarting",
+                             _snapshot())
+            cfg.progress_msg_ids.pop(user_id, None)
 
         elif cfg.progress_msg_ids.get(user_id):
             await _edit_card(admin_app, admin_id, user_id,
@@ -837,7 +841,7 @@ async def run_transfer(
 
     except asyncio.CancelledError:
         # Shutdown ran out of patience and cancelled us: save the place, keep the marker.
-        cancelled = True
+        resume_later = True
         status_text = "The bot is restarting. This transfer carries on by itself when it is back."
         if save_resume is not None:
             try:
@@ -857,9 +861,10 @@ async def run_transfer(
     finally:
         cfg.active_transfers.pop(user_id, None)
         cfg.paused_transfers.pop(user_id, None)
-        if not (cancelled or cfg.shutting_down):
+        if not resume_later:
             try:   # finished, stopped by the user, or failed: nothing to resume by itself
-                await set_transfer_marker(state_db, running=False, card_msg_id=None, auto_resumes=0)
+                await set_transfer_marker(state_db, running=False, paused=False,
+                                          card_msg_id=None, auto_resumes=0)
             except Exception as me:
                 L.warning(f"[XFER] Could not clear the running marker  err={me}  user={user_id}")
 
@@ -868,7 +873,7 @@ async def run_transfer(
         elapsed_final = time.time() - transfer_start
         leftover_msg  = cfg.progress_msg_ids.get(user_id)
         if leftover_msg:
-            restarting = cancelled or cfg.shutting_down
+            restarting = resume_later
             await _edit_card(admin_app, admin_id, user_id,
                              count, total, elapsed_final, len(failed_files),
                              "restarting" if restarting else ui.TransferState.STOPPED,

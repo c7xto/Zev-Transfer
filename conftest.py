@@ -40,6 +40,8 @@ def _stub_restart_markers(monkeypatch):
     monkeypatch.setattr(mdb, "set_transfer_marker", _none)
     monkeypatch.setattr(mdb, "set_monitor_card", _none)
     monkeypatch.setattr(mdb, "load_monitor_card", _none)
+    import monitor
+    monkeypatch.setattr(monitor, "set_monitor_card", _none)
     yield
     import config as cfg
     cfg.shutting_down = False

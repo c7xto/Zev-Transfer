@@ -20,6 +20,7 @@ from user_db import (
     load_monitor_resume_token,
     mark_as_sent,
     save_monitor_resume_token,
+    set_monitor_card,
 )
 
 L = cfg.logger
@@ -45,7 +46,7 @@ def _not_posted_text(names: list[str]) -> str:
 
 
 async def _edit_status(admin_app: Client, user_id: int, progress: dict,
-                       state: str = "running") -> None:
+                       state: str = "running", state_db=None) -> None:
     """Best-effort update of the monitor's persistent Telegram card."""
     cfg.monitor_progress[user_id] = dict(progress)
     msg_id = cfg.monitor_msg_ids.get(user_id)
@@ -64,7 +65,12 @@ async def _edit_status(admin_app: Client, user_id: int, progress: dict,
         msg = await admin_app.send_message(user_id, text, reply_markup=markup)
         cfg.monitor_msg_ids[user_id] = msg.id
     except Exception:
-        pass
+        return
+    if state_db is not None:   # so the next restart edits this card instead of posting another
+        try:
+            await set_monitor_card(state_db, msg.id)
+        except Exception as e:
+            L.warning(f"[MON] Could not save the live sync card  err={e}  user={user_id}")
 
 _CS_NOT_SUPPORTED_MARKERS = (
     "The $changeStream stage is only supported on replica sets",
@@ -96,6 +102,9 @@ async def run_monitor(
     admin_id = user_id
     if state_db is None:
         raise RuntimeError("Host-owned state database is required")
+
+    async def _edit(*a, **k):
+        await _edit_status(*a, state_db=state_db, **k)
 
     if cfg.active_monitors.get(user_id):
         L.warning(f"[MON] Monitor already running  user={user_id}")
@@ -132,7 +141,7 @@ async def run_monitor(
         return dict(progress)
 
     try:
-        await _edit_status(admin_app, user_id, _progress(), "starting")
+        await _edit(admin_app, user_id, _progress(), "starting")
         # ── Resolve target channel ────────────────────────────────────────────
         target = str(user_cfg["target"])
         target_id = await target_resolve.resolve_target_chat_id(worker, target)
@@ -142,7 +151,7 @@ async def run_monitor(
         # ── Check Change Streams support ──────────────────────────────────────
         # user_db is already connected to the right database — reuse its client.
         L.info(f"[MON] Checking Change Streams support  user={user_id}")
-        await _edit_status(
+        await _edit(
             admin_app, user_id,
             _progress("Checking MongoDB Change Streams support"),
             "starting")
@@ -169,7 +178,7 @@ async def run_monitor(
             L.error(f"[MON] Change Streams unavailable — monitor blocked  user={user_id}")
             cfg.active_monitors.pop(user_id, None)
             terminal_state = "failed"
-            await _edit_status(admin_app, user_id, _progress(
+            await _edit(admin_app, user_id, _progress(
                 "Monitor cannot start",
                 error=("Change Streams are unavailable. Check that the source "
                        "is an Atlas/replica-set database and the user has permission."),
@@ -184,7 +193,7 @@ async def run_monitor(
         resume_token = await load_monitor_resume_token(state_db)
         if resume_token:
             L.info(f"[MON] Resuming from persisted checkpoint  user={user_id}")
-        await _edit_status(
+        await _edit(
             admin_app, user_id,
             _progress("Watching MongoDB for new files"),
             "running")
@@ -243,7 +252,7 @@ async def run_monitor(
                                     if floods > 3:
                                         raise
                                     L.warning(f"[MON] FloodWait {fw.value}s  file_id={fid}  user={user_id}")
-                                    await _edit_status(
+                                    await _edit(
                                         admin_app, user_id,
                                         _progress(f"Telegram rate limit — retrying in {fw.value + 3}s"),
                                         "waiting")
@@ -276,7 +285,7 @@ async def run_monitor(
                             await _report_failed()
                             L.warning(f"[MON] FloodWait persisted — file skipped  "
                                       f"file_id={file_id}  wait={fw.value}s  user={user_id}")
-                            await _edit_status(
+                            await _edit(
                                 admin_app, user_id,
                                 _progress(f"Telegram rate limit — pausing {fw.value + 3}s",
                                           error=f"FloodWait {fw.value}s"),
@@ -291,7 +300,7 @@ async def run_monitor(
                             await _report_failed()
                             L.warning(f"[MON] Send failed  file_id={file_id}  "
                                       f"err={se}  user={user_id}")
-                            await _edit_status(
+                            await _edit(
                                 admin_app, user_id,
                                 _progress("Watching MongoDB for new files",
                                           error=str(se)),
@@ -312,7 +321,7 @@ async def run_monitor(
                                f"total_sent={counters['sent']}  user={user_id}")
                         now = time.monotonic()
                         if now - last_ui_edit >= _UI_EDIT_INTERVAL:
-                            await _edit_status(
+                            await _edit(
                                 admin_app, user_id,
                                 _progress("Watching MongoDB for new files"),
                                 "running")
@@ -343,7 +352,7 @@ async def run_monitor(
                         ui.monitor_status_controls("running", user_id))
                 L.warning(f"[MON] Stream dropped — reconnecting in 5s  "
                            f"err={stream_err}  user={user_id}")
-                await _edit_status(
+                await _edit(
                     admin_app, user_id,
                     _progress("MongoDB stream disconnected — reconnecting in 5s",
                               error=str(stream_err)),
@@ -351,7 +360,7 @@ async def run_monitor(
                 await asyncio.sleep(5)
                 L.info(f"[MON] Stream reconnected  user={user_id}")
                 progress.pop("error", None)
-                await _edit_status(
+                await _edit(
                     admin_app, user_id,
                     _progress("Watching MongoDB for new files"),
                     "running")
@@ -374,7 +383,7 @@ async def run_monitor(
                         else "Monitor stopped — checkpoint saved"
                         if terminal_state == "stopped"
                         else "Monitor stopped because of an error")
-        await _edit_status(
+        await _edit(
             admin_app, user_id,
             _progress(final_status),
             terminal_state)

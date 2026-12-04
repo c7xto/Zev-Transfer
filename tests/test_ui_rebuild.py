@@ -88,8 +88,14 @@ async def test_old_stopmonitor_alias_turns_off_live_sync(monkeypatch):
     monkeypatch.setattr(mdb, "get_or_create_user", get_user)
     cfg.active_monitors[USER] = True
     msg = _Msg("/stopmonitor")
+    msg.chat = SimpleNamespace(id=USER)
+
+    async def send_message(chat_id, text, **kw):   # commands answer with a fresh message
+        msg.replies.append(text)
+        return SimpleNamespace(id=1)
+
     try:
-        await mdb._msg_handler_inner(None, msg)
+        await mdb._msg_handler_inner(SimpleNamespace(send_message=send_message), msg)
         assert USER not in cfg.active_monitors
         assert "live sync" in msg.replies[0].lower()
     finally:

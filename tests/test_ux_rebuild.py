@@ -133,10 +133,14 @@ async def test_command_keeps_one_control_message(world, monkeypatch):  # noqa: F
         from_user = SimpleNamespace(id=USER, username="u")
         chat = SimpleNamespace(id=USER, type=enums.ChatType.PRIVATE)
 
-        async def reply(self, text, reply_markup=None, **kw):
-            world.rec.shown.append((text, reply_markup))
-            return SimpleNamespace(id=32)
+        async def reply(self, text, **kw):
+            raise AssertionError("a reply would quote the command that is deleted")
 
+    async def send_message(chat_id, text, reply_markup=None, **kw):
+        world.rec.shown.append((text, reply_markup))
+        return SimpleNamespace(id=32)
+
+    world.rec.send_message = send_message
     await mdb.msg_handler(world.rec, Msg())
     assert sorted(deleted) == [30, 31]                  # the typed command and the old panel
     assert world.state["user"]["panel_msg_id"] == 32
@@ -177,7 +181,7 @@ async def test_finished_transfer_clears_the_running_marker(monkeypatch):
     calls = _markers(monkeypatch)
     await _run(FakeWorker(), docs, 9601)
     assert calls[0]["running"] is True
-    assert calls[-1] == {"running": False, "card_msg_id": None, "auto_resumes": 0}
+    assert calls[-1] == {"running": False, "paused": False, "card_msg_id": None, "auto_resumes": 0}
 
 
 @pytest.mark.asyncio
@@ -327,3 +331,130 @@ async def test_shutdown_signals_transfers_then_waits(monkeypatch):
     finally:
         cfg.active_tasks.pop(f"transfer:{uid}", None)
     assert finished == [True]                    # ended by the signal, not by cancel
+
+
+# ── 3. what the user chose survives a restart (Fable review) ─────────────────
+def _mdb_markers(monkeypatch):
+    calls = []
+
+    async def marker(db, **fields):
+        calls.append(fields)
+
+    monkeypatch.setattr(mdb, "set_transfer_marker", marker)
+    return calls
+
+
+def _boot_with(world, monkeypatch, state):  # noqa: F811
+    monkeypatch.setattr(mdb, "get_all_configured_users", _async_value([dict(world.state["user"])]))
+    monkeypatch.setattr(mdb, "load_state", _async_value(state))
+    monkeypatch.setattr(mdb.asyncio, "sleep", _async_value(None))
+    return mdb._boot_auto_resume()
+
+
+@pytest.mark.asyncio
+async def test_pause_resume_and_stop_are_saved(world, monkeypatch):  # noqa: F811
+    _clear_cards()
+    calls = _mdb_markers(monkeypatch)
+    q = lambda d: mdb._cb_handler_inner(world.rec, _query(world.rec, d))  # noqa: E731
+    cfg.active_transfers[USER] = True
+    await q("ctrl_pause")
+    await q("ctrl_resume")
+    await q("ctrl_stop")
+    assert calls == [{"paused": True}, {"paused": False}, {"running": False, "paused": False}]
+    _clear_cards()
+    cfg.paused_transfers.pop(USER, None)
+
+
+@pytest.mark.asyncio
+async def test_boot_asks_about_a_paused_transfer_instead_of_resuming(world, monkeypatch):  # noqa: F811
+    _clear_cards()
+    _mdb_markers(monkeypatch)
+    await _boot_with(world, monkeypatch, {"running": True, "paused": True, "offset": 2000})
+    assert world.launched == []
+    assert ui.small_caps("A transfer is paused") in world.rec.shown[-1][0]
+
+
+@pytest.mark.asyncio
+async def test_boot_leaves_a_stopped_transfer_stopped(world, monkeypatch):  # noqa: F811
+    _clear_cards()
+    await _boot_with(world, monkeypatch, {"running": False, "offset": 2000})
+    assert world.launched == [] and world.rec.shown == []
+
+
+@pytest.mark.asyncio
+async def test_boot_asks_after_cut_offs_even_with_no_saved_place(world, monkeypatch):  # noqa: F811
+    _clear_cards()
+    _mdb_markers(monkeypatch)
+    await _boot_with(world, monkeypatch, {"running": True, "auto_resumes": 3, "last_id": None})
+    assert world.launched == []
+    assert ui.small_caps("A transfer was cut off") in world.rec.shown[-1][0]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_keeps_the_paused_flag(monkeypatch):
+    uid = 9605
+    cfg.active_transfers[uid] = True
+    cfg.paused_transfers[uid] = True
+    monkeypatch.setattr(mdb, "stop_all_workers", _async_value(None))
+    monkeypatch.setattr(mdb, "close_all_user_motor_clients", lambda: None)
+    monkeypatch.setattr(mdb, "app", SimpleNamespace(is_connected=False))
+    await mdb._shutdown()
+    assert cfg.paused_transfers.pop(uid, None) is True and uid not in cfg.active_transfers
+
+
+@pytest.mark.asyncio
+async def test_transfer_that_finishes_during_shutdown_clears_the_marker(monkeypatch):
+    uid = 9606
+    docs = _string_docs(10)
+    _setup(monkeypatch, set(), [], user_id=uid)
+    calls = _markers(monkeypatch)
+
+    class Worker(FakeWorker):
+        async def send_media_group(self, chat_id, media):
+            await super().send_media_group(chat_id, media)
+            cfg.shutting_down = True              # restart begins during the last album
+            cfg.active_transfers.pop(uid, None)
+
+    cfg.active_transfers[uid] = True
+    await transfer.run_transfer(Worker(), FakeAdminQuiet(),
+                                {"_id": uid, "col_name": "f", "target": "-1001", "speed_delay": 3.5},
+                                __import__("test_transfer_pipeline").FakeSourceDB(docs), object())
+    assert calls[-1]["running"] is False          # done, so nothing to resume after the restart
+
+
+@pytest.mark.asyncio
+async def test_replacement_live_sync_card_is_saved(monkeypatch):
+    uid = 9503
+    admin = _Admin()
+    saved = []
+
+    async def gone(*a, **k):
+        raise RuntimeError("[400 MESSAGE_ID_INVALID]")
+
+    async def save(db, msg_id):
+        saved.append((db, msg_id))
+
+    admin.edit_message_text = gone
+    monkeypatch.setattr(monitor, "set_monitor_card", save)
+    cfg.monitor_msg_ids[uid] = 41
+    await monitor._edit_status(admin, uid, {"status": "x"}, "running", state_db="db")
+    assert saved == [("db", 99)]
+    cfg.monitor_msg_ids.pop(uid, None)
+
+
+@pytest.mark.asyncio
+async def test_show_progress_removes_the_old_card_and_saves_the_new_one(world, monkeypatch):  # noqa: F811
+    _clear_cards()
+    calls = _mdb_markers(monkeypatch)
+    deleted = []
+
+    async def delete_messages(chat_id, ids):
+        deleted.append(ids)
+
+    world.rec.delete_messages = delete_messages
+    cfg.active_transfers[USER] = True
+    cfg.progress_msg_ids[USER] = 40
+    await mdb._cb_handler_inner(world.rec, _query(world.rec, ui.CB_SHOW_LIVE))
+    assert deleted == [40] and cfg.progress_msg_ids[USER] == 5
+    assert {"card_msg_id": 5} in calls
+    _clear_cards()
