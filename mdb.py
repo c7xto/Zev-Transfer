@@ -487,6 +487,7 @@ async def _msg_handler_inner(client: Client, message: Message) -> None:
             return await say("⏹ **Turning off live sync.**")
         if _cancel_task(user_id, "prescan"):
             return await say("⏹ **Stopping the channel check.**")
+        await _set_marker(user_id, running=False, paused=False)   # a transfer left from before a restart
         return await say("Nothing is running.")
 
     # /prescan
@@ -811,6 +812,8 @@ async def _cb_ctrl_pause(client, query, user, user_id, data, answer):
 
 
 async def _cb_ctrl_resume(client, query, user, user_id, data, answer):
+    if not cfg.active_transfers.get(user_id):   # e.g. a card left from before a restart
+        return await answer("No transfer is running.", alert=True)
     cfg.paused_transfers.pop(user_id, None)
     await _set_marker(user_id, paused=False)
     prog = cfg.transfer_progress.get(user_id, {})
@@ -831,6 +834,7 @@ async def _cb_ctrl_stop(client, query, user, user_id, data, answer):
         cfg.active_monitors.get(user_id) or _task_running(user_id, "monitor"))
     prescan_running = _task_running(user_id, "prescan")
     if not (transfer_running or monitor_running or prescan_running):
+        await _set_marker(user_id, running=False, paused=False)   # a card left from before a restart
         return await answer("Nothing is running.", alert=True)
 
     stopped = []
@@ -1071,9 +1075,10 @@ async def _cb_show_live(client, query, user, user_id, data, answer):
     else:
         return await _cb_go_home(client, query, user, user_id, data, answer)
     old = cards.get(user_id)
-    cards[user_id] = msg.id
+    cards[user_id] = msg.id      # before the edit, so a job update cannot slip in between
     await answer()
-    await _show(client, user_id, text, markup, msg)
+    msg = await _show(client, user_id, text, markup, msg)   # a new message if the edit failed
+    cards[user_id] = msg.id
     if old and old != msg.id:   # the old card would sit frozen in the chat
         try:
             await client.delete_messages(user_id, old)
@@ -1533,7 +1538,7 @@ async def _boot_auto_resume() -> None:
             # version (no marker). A transfer the user stopped (running=False) stays stopped.
             ask = running or (has_cursor and "running" not in state)
             if not ask:
-                if not has_cursor and user.get("monitor_on"):
+                if user.get("monitor_on"):
                     # Live sync was on before the restart: turn it back on. It
                     # resumes from its saved checkpoint, so the downtime is covered.
                     cfg.logger.info(f"[BOOT] Turning live sync back on  user={user_id}")

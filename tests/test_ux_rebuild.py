@@ -458,3 +458,40 @@ async def test_show_progress_removes_the_old_card_and_saves_the_new_one(world, m
     assert deleted == [40] and cfg.progress_msg_ids[USER] == 5
     assert {"card_msg_id": 5} in calls
     _clear_cards()
+
+
+# ── 4. Fable re-review ───────────────────────────────────────────────────────
+@pytest.mark.asyncio
+async def test_live_sync_comes_back_after_restart_even_with_a_stopped_transfer(world, monkeypatch):  # noqa: F811
+    _clear_cards()
+    world.state["user"]["monitor_on"] = True
+    await _boot_with(world, monkeypatch, {"running": False, "offset": 2000})
+    assert world.launched == ["monitor"] and world.rec.shown == []
+    _clear_cards()
+
+
+@pytest.mark.asyncio
+async def test_stale_card_resume_claims_nothing_and_stop_clears_the_marker(world, monkeypatch):  # noqa: F811
+    _clear_cards()
+    calls = _mdb_markers(monkeypatch)
+    q = lambda d: mdb._cb_handler_inner(world.rec, _query(world.rec, d))  # noqa: E731
+    await q("ctrl_resume")                         # nothing runs after the restart
+    assert calls == []
+    await q("ctrl_stop")
+    assert calls == [{"running": False, "paused": False}]
+
+
+@pytest.mark.asyncio
+async def test_show_progress_tracks_the_new_message_when_the_edit_fails(world, monkeypatch):  # noqa: F811
+    _clear_cards()
+    _mdb_markers(monkeypatch)
+    cfg.active_transfers[USER] = True
+
+    async def show(client, chat_id, text, markup=None, edit=None, **kw):
+        return SimpleNamespace(id=88)               # edit failed, a new message was posted
+
+    monkeypatch.setattr(mdb, "_show", show)
+    world.rec.delete_messages = _async_value(None)
+    await mdb._cb_handler_inner(world.rec, _query(world.rec, ui.CB_SHOW_LIVE))
+    assert cfg.progress_msg_ids[USER] == 88
+    _clear_cards()

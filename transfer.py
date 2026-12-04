@@ -790,7 +790,8 @@ async def run_transfer(
 
         # ── Transfer completed naturally ──────────────────────────────────────
         # (a restart clears active_transfers, but a run that reached the end is still done)
-        if ledger_ok and (cfg.active_transfers.get(user_id) or cfg.shutting_down) and count >= total:
+        if (ledger_ok and count >= total
+                and (cfg.active_transfers.get(user_id) or (cfg.shutting_down and keep and not pending))):
             await clear_state(state_db)
             try:
                 await clear_channel_index(state_db)
