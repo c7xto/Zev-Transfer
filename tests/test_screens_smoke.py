@@ -49,7 +49,7 @@ def _query(rec, data):
 
     return SimpleNamespace(
         from_user=SimpleNamespace(id=USER, username="u"), data=data, answer=answer,
-        message=SimpleNamespace(edit_text=edit_text, edit_reply_markup=edit_reply_markup))
+        message=SimpleNamespace(id=5, edit_text=edit_text, edit_reply_markup=edit_reply_markup))
 
 
 class _Msg:

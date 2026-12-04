@@ -49,24 +49,20 @@ async def _edit_status(admin_app: Client, user_id: int, progress: dict,
     """Best-effort update of the monitor's persistent Telegram card."""
     cfg.monitor_progress[user_id] = dict(progress)
     msg_id = cfg.monitor_msg_ids.get(user_id)
-    if not msg_id:
+    if msg_id == cfg.CARD_DETACHED and state != "failed":
+        return          # the user moved to another screen; a failure still gets a message
+    text = ui.build_monitor_card(progress, state)
+    markup = ui.monitor_status_controls(state, user_id)
+    if msg_id:
         try:
-            msg = await admin_app.send_message(
-                user_id,
-                ui.build_monitor_card(progress, state),
-                reply_markup=ui.monitor_status_controls(state, user_id),
-            )
-            cfg.monitor_msg_ids[user_id] = msg.id
-        except Exception:
-            pass
-        return
+            await admin_app.edit_message_text(user_id, msg_id, text, reply_markup=markup)
+            return
+        except Exception as e:
+            if "MESSAGE_ID_INVALID" not in str(e):   # card deleted: post a new one below
+                return
     try:
-        await admin_app.edit_message_text(
-            user_id,
-            msg_id,
-            ui.build_monitor_card(progress, state),
-            reply_markup=ui.monitor_status_controls(state, user_id),
-        )
+        msg = await admin_app.send_message(user_id, text, reply_markup=markup)
+        cfg.monitor_msg_ids[user_id] = msg.id
     except Exception:
         pass
 
@@ -373,7 +369,9 @@ async def run_monitor(
         await _report_failed(force=True)
         L.info(f"[MON] Monitor stopped  sent={counters['sent']}  "
                f"failed={counters['failed']}  user={user_id}")
-        final_status = ("Monitor stopped — checkpoint saved"
+        final_status = ("Paused for a bot restart — turns back on by itself"
+                        if cfg.shutting_down
+                        else "Monitor stopped — checkpoint saved"
                         if terminal_state == "stopped"
                         else "Monitor stopped because of an error")
         await _edit_status(

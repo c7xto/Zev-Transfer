@@ -21,3 +21,25 @@ os.environ.setdefault("BOT_TOKEN", "123456789:TEST0DUMMY0TOKEN0FOR0PYTEST0ONLY12
 os.environ.setdefault("TELEGRAM_API_ID", "12345")
 os.environ.setdefault("TELEGRAM_API_HASH", "0123456789abcdef0123456789abcdef")
 os.environ.setdefault("MONGO_URI", "mongodb://testuser:testpass@127.0.0.1:27017/test")
+
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _stub_restart_markers(monkeypatch):
+    """Tests use fake databases: the restart bookkeeping (running marker and
+    saved card ids) is stubbed here and checked by its own tests."""
+    import mdb
+    import transfer
+
+    async def _none(*a, **k):
+        return None
+
+    monkeypatch.setattr(transfer, "set_transfer_marker", _none)
+    monkeypatch.setattr(mdb, "set_transfer_marker", _none)
+    monkeypatch.setattr(mdb, "set_monitor_card", _none)
+    monkeypatch.setattr(mdb, "load_monitor_card", _none)
+    yield
+    import config as cfg
+    cfg.shutting_down = False

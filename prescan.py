@@ -30,6 +30,8 @@ async def _edit_status(admin_app: Client, user_id: int, progress: dict,
     """Best-effort edit of the persistent Telegram pre-scan card."""
     cfg.prescan_progress[user_id] = dict(progress)
     msg_id = cfg.prescan_msg_ids.get(user_id)
+    if msg_id == cfg.CARD_DETACHED and state not in ("done", "failed"):
+        return          # the user moved to another screen; the result still gets a message
     if not msg_id:
         try:
             msg = await admin_app.send_message(
@@ -86,7 +88,7 @@ async def run_prescan(
     # mdb.py normally creates this card before scheduling the task so even
     # database connection setup is visible. This fallback also covers direct
     # calls and keeps the operation observable if that initial send failed.
-    if not cfg.prescan_msg_ids.get(user_id):
+    if user_id not in cfg.prescan_msg_ids:
         try:
             msg = await admin_app.send_message(
                 admin_id,

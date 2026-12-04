@@ -257,6 +257,14 @@ SYSTEM_TASK_MOTOR_EVICTION = -1
 # total registered users, not by transfer count) — not an unbounded leak.
 launch_locks:        dict[int, asyncio.Lock]  = {}
 
+# Set by mdb._shutdown: a transfer that ends while this is True was cut off by a
+# restart (not stopped by the user), so it keeps its running marker and resumes.
+shutting_down: bool = False
+
+# A live card id of 0 means "detached": the user navigated away from the card,
+# so the job stops editing that message until it is shown again.
+CARD_DETACHED = 0
+
 
 # ── UI constants ──────────────────────────────────────────────────────────────
 SEP  = "━" * 28

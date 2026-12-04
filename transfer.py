@@ -34,6 +34,7 @@ from user_db import (
     load_state,
     mark_as_sent,
     save_state,
+    set_transfer_marker,
 )
 
 L = cfg.logger
@@ -222,16 +223,22 @@ async def _edit_card(
     transfer loop never attempts a second edit on a closed card.
     """
     msg_id = cfg.progress_msg_ids.get(user_id)
+    text = (ui.build_progress_snapshot_card(progress, state) if progress
+            else ui.build_progress_card(count, total, elapsed, failed, state))
     if not msg_id:
+        # Detached card (the user moved to another screen): only a failure is
+        # worth a new message, since it needs the user's attention.
+        if msg_id == cfg.CARD_DETACHED and state == "failed":
+            try:
+                await admin_app.send_message(admin_id, text, reply_markup=ui.live_controls(state))
+            except Exception:
+                pass
+        if state in ("stopped", "done", "failed"):
+            cfg.progress_msg_ids.pop(user_id, None)
         return
     try:
         await admin_app.edit_message_text(
-            admin_id,
-            msg_id,
-            (ui.build_progress_snapshot_card(progress, state)
-             if progress else
-             ui.build_progress_card(count, total, elapsed, failed, state)),
-            reply_markup=ui.live_controls(state))
+            admin_id, msg_id, text, reply_markup=ui.live_controls(state))
     except Exception:
         pass
     if state in ("stopped", "done", "failed"):
@@ -363,8 +370,14 @@ async def run_transfer(
         return snapshot
 
     L.info(f"[XFER] Transfer started  user={user_id}  speed={current_speed}s")
+    save_resume = None     # set once the cursor helpers exist; used if a restart cancels us
+    cancelled = False
 
     try:
+        # Running marker: if the process dies, the next start finds it and resumes.
+        await set_transfer_marker(
+            state_db, running=True,
+            card_msg_id=cfg.progress_msg_ids.get(user_id) or None)
         # ── Pre-flight: resolve target channel ────────────────────────────────
         L.info(f"[XFER] Running pre-flight checks  user={user_id}")
         await _edit_card(admin_app, admin_id, user_id,
@@ -454,6 +467,9 @@ async def run_transfer(
                 offset=off,
                 mode=cursor_mode,
             )
+
+        save_resume = _save_resume
+        reset_resumes = True        # clear the restart-loop counter after first real send
 
         async def _deliver(chunk: list) -> bool | None:
             """Send one album of fresh documents.
@@ -749,6 +765,10 @@ async def run_transfer(
             if not ledger_ok:
                 keep = False
             await _save_resume()
+            if reset_resumes and sent_files > 0:
+                # Real progress since this start: reset the restart-loop counter once.
+                reset_resumes = False
+                await set_transfer_marker(state_db, auto_resumes=0)
 
             # Keep the card moving while only duplicates are being skipped.
             now_t = time.time()
@@ -796,6 +816,15 @@ async def run_transfer(
         # ── Stopped by /stop command (no button, so msg_id still present) ────
         # ── Sent files could not be ledgered (stopped during a DB outage) ────
         # Never clear_state here: the unrecorded IDs are in the log.
+        elif cfg.shutting_down:
+            # Cut off by a restart, not by the user: the marker stays set and the
+            # next start carries on from the saved place.
+            status_text = "The bot is restarting. This transfer carries on by itself when it is back."
+            await _edit_card(admin_app, admin_id, user_id,
+                             count, total, elapsed_final, len(failed_files), "restarting",
+                             _snapshot())
+            cfg.progress_msg_ids.pop(user_id, None)
+
         elif not ledger_ok:
             await _edit_card(admin_app, admin_id, user_id,
                              count, total, elapsed_final, len(failed_files), ui.TransferState.FAILED,
@@ -805,6 +834,17 @@ async def run_transfer(
             await _edit_card(admin_app, admin_id, user_id,
                              count, total, elapsed_final, len(failed_files), ui.TransferState.STOPPED,
                              _snapshot())
+
+    except asyncio.CancelledError:
+        # Shutdown ran out of patience and cancelled us: save the place, keep the marker.
+        cancelled = True
+        status_text = "The bot is restarting. This transfer carries on by itself when it is back."
+        if save_resume is not None:
+            try:
+                await save_resume()
+            except Exception as se:
+                L.warning(f"[XFER] Could not save the place on shutdown  err={se}  user={user_id}")
+        raise
 
     except Exception as e:
         L.exception(f"[XFER] Worker error  err={e}  user={user_id}")
@@ -817,15 +857,23 @@ async def run_transfer(
     finally:
         cfg.active_transfers.pop(user_id, None)
         cfg.paused_transfers.pop(user_id, None)
+        if not (cancelled or cfg.shutting_down):
+            try:   # finished, stopped by the user, or failed: nothing to resume by itself
+                await set_transfer_marker(state_db, running=False, card_msg_id=None, auto_resumes=0)
+            except Exception as me:
+                L.warning(f"[XFER] Could not clear the running marker  err={me}  user={user_id}")
 
         # If a card is still open (e.g., unhandled exception mid-transfer),
         # give it a terminal edit so the user isn't left with a stale card.
         elapsed_final = time.time() - transfer_start
         leftover_msg  = cfg.progress_msg_ids.get(user_id)
         if leftover_msg:
+            restarting = cancelled or cfg.shutting_down
             await _edit_card(admin_app, admin_id, user_id,
-                             count, total, elapsed_final, len(failed_files), ui.TransferState.STOPPED,
+                             count, total, elapsed_final, len(failed_files),
+                             "restarting" if restarting else ui.TransferState.STOPPED,
                              _snapshot())
+            cfg.progress_msg_ids.pop(user_id, None)
 
         # Clean up progress snapshot
         cfg.transfer_progress.pop(user_id, None)

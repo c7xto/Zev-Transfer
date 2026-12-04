@@ -78,7 +78,10 @@ from user_db import (
     get_channel_index_count,
     get_stats,
     init_user_db,
+    load_monitor_card,
     load_state,
+    set_monitor_card,
+    set_transfer_marker,
 )
 
 # ── Parent bot client ─────────────────────────────────────────────────────────
@@ -225,25 +228,39 @@ _SECRET_STEPS = ("api_hash", "bot_token", "mongo_uri")
 _PAIRED_STEPS = ("api_id", "mongo_uri", "db_name")
 
 
-async def _send_wizard_step(client: Client, chat_id: int, step: str, user: dict) -> None:
-    """Send the prompt for the given setup wizard step."""
+async def _send_wizard_step(client: Client, chat_id: int, step: str, user: dict,
+                            edit=None, lead: str = ""):
+    """Show the prompt for a setup wizard step. With `edit` (the message a button
+    was tapped on) the prompt replaces that message instead of adding a new one."""
     step_cfg = WIZARD_STEPS[step]
     head, _, body = step_cfg["prompt"].partition("\n")
     text     = f"**{ui.small_caps(head)}**\n{body}"
 
+    text     = lead + text
+    kb = None
     # For db_name step, show browse button if mongo_uri is already set
     if step == "db_name" and user.get("mongo_uri"):
         kb = ui.InlineKeyboardMarkup([[
             ui._btn("📂 Pick database", "explore_dbs", ui.GO),
         ]])
-        await client.send_message(chat_id, text, reply_markup=kb)
     elif step == "col_name" and user.get("db_name"):
         kb = ui.InlineKeyboardMarkup([[
             ui._btn("📜 Pick collection", "explore_cols", ui.GO),
         ]])
-        await client.send_message(chat_id, text, reply_markup=kb)
-    else:
-        await client.send_message(chat_id, text)
+    return await _show(client, chat_id, text, kb, edit)
+
+
+async def _show(client, chat_id: int, text: str, markup=None, edit=None, **kw):
+    """Edit `edit` (the message a button was tapped on) in place; post a new
+    message only when there is nothing to edit or the edit fails."""
+    if edit is not None:
+        try:
+            await edit.edit_text(text, reply_markup=markup, **kw)
+            return edit
+        except Exception as exc:
+            if "MESSAGE_NOT_MODIFIED" in str(exc):
+                return edit
+    return await client.send_message(chat_id, text, reply_markup=markup, **kw)
 
 
 async def _process_wizard_input(
@@ -361,7 +378,9 @@ async def msg_handler(client: Client, message: Message) -> None:
     if not message.chat or message.chat.type != enums.ChatType.PRIVATE:
         return
     try:
-        await _msg_handler_inner(client, message)
+        reply = await _msg_handler_inner(client, message)
+        if reply is not None and (message.text or "").startswith("/"):
+            await _tidy_after_command(client, message, reply)
     except Exception as exc:
         cfg.logger.exception(f"[SYSTEM] Unhandled error in msg_handler  err={exc}")
         try:
@@ -429,8 +448,7 @@ async def _msg_handler_inner(client: Client, message: Message) -> None:
             return await message.reply(_SETUP_CONFIRM_TEXT, reply_markup=ui.setup_confirm_menu())
         await reset_user_config(user_id)
         fresh_user = await get_user(user_id)
-        await _send_wizard_step(client, user_id, "api_id", fresh_user)
-        return
+        return await _send_wizard_step(client, user_id, "api_id", fresh_user)
 
     # /transfer
     elif cmd == "/transfer":
@@ -449,6 +467,7 @@ async def _msg_handler_inner(client: Client, message: Message) -> None:
             reply_markup=ui.live_controls(ui.TransferState.RUNNING))
         cfg.progress_msg_ids[user_id] = card_msg.id
         _track_task(_launch_transfer(user), user_id, "transfer")
+        return card_msg
 
     # /stop — stops whatever is running (only one job runs at a time)
     elif cmd == "/stop":
@@ -473,8 +492,11 @@ async def _msg_handler_inner(client: Client, message: Message) -> None:
         busy = _blocking_operation(user_id)
         if busy:
             return await message.reply(f"⚠️ Stop {busy} first.")
+        card = await message.reply(ui.build_prescan_card(_PRESCAN_START),
+                                   reply_markup=ui.prescan_controls("running"))
+        cfg.prescan_msg_ids[user_id] = card.id     # the reply is the live card
         _track_task(_launch_prescan(user), user_id, "prescan")
-        await message.reply("🔎 **Checking the channel…** A status card will appear below.")
+        return card
 
     # /monitor
     elif cmd == "/monitor":
@@ -485,9 +507,12 @@ async def _msg_handler_inner(client: Client, message: Message) -> None:
         busy = _blocking_operation(user_id)
         if busy:
             return await message.reply(f"⚠️ Stop {busy} first.")
+        card = await message.reply(ui.build_monitor_card(_MONITOR_START, "starting"),
+                                   reply_markup=ui.monitor_status_controls("starting", user_id))
+        cfg.monitor_msg_ids[user_id] = card.id     # the reply is the live card
         _track_task(_launch_monitor(user), user_id, "monitor")
         await _remember_monitor(user_id, True)
-        await message.reply("🟢 **Turning on live sync…** A status card will appear below.")
+        return card
 
     # /wipe
     elif cmd == "/wipe":
@@ -507,6 +532,35 @@ async def _msg_handler_inner(client: Client, message: Message) -> None:
 
 
 _NOT_SET_UP = "⚠️ Not set up yet. Send /setup first."
+
+_MONITOR_START = {"status": "Connecting to databases", "sent": 0, "failed": 0, "elapsed": 0.0}
+_PRESCAN_START = {"phase": "Connecting to databases", "step": 0, "current": 0,
+                  "total": 0, "elapsed": 0.0}
+
+
+def _live_card_ids(user_id: int) -> set:
+    return {d.get(user_id) for d in
+            (cfg.progress_msg_ids, cfg.monitor_msg_ids, cfg.prescan_msg_ids)} - {None, 0}
+
+
+async def _tidy_after_command(client, message, reply) -> None:
+    """Keep one control message: delete the command the user typed and the
+    previous control message (never a live progress card), then remember the
+    new one. Best effort: Telegram may refuse to delete old messages."""
+    user_id = message.from_user.id
+    try:
+        old = (await get_user(user_id) or {}).get("panel_msg_id")
+        doomed = [message.id]
+        if old and old != getattr(reply, "id", None) and old not in _live_card_ids(user_id):
+            doomed.append(old)
+        try:
+            await client.delete_messages(user_id, doomed)
+        except Exception:
+            pass
+        if getattr(reply, "id", None):
+            await update_user_field(user_id, "panel_msg_id", reply.id)
+    except Exception as e:
+        cfg.logger.warning(f"[SYSTEM] Chat tidy-up skipped  user={user_id}  err={e}")
 
 _SETUP_CONFIRM_TEXT = (
     "⚠️ **Run setup again?**\n\n"
@@ -590,28 +644,29 @@ async def _cb_set_field(client, query, user, user_id, data, answer):
     step = field_to_step[data]
     await update_user_field(user_id, "setup_step", step)
     await answer()
-    await _send_wizard_step(client, user_id, step, user)
+    await _send_wizard_step(client, user_id, step, user, edit=query.message)
 
 
 async def _cb_explore_dbs(client, query, user, user_id, data, answer):
     await answer("Loading your databases…")
     mongo_uri = user.get("mongo_uri")
+    back = ui.back_button("settings_menu")
     if not mongo_uri:
-        await client.send_message(
-            user_id, "⚠️ Set your MongoDB link first: Settings › Advanced › MongoDB link.")
+        await _show(client, user_id,
+                    "⚠️ Set your MongoDB link first: Settings › Advanced › MongoDB link.",
+                    back, query.message)
         return
     try:
         dbs = await list_user_databases(mongo_uri)
     except Exception as e:
-        await client.send_message(user_id, f"❌ Could not fetch databases:\n`{e}`")
+        await _show(client, user_id, f"❌ Could not fetch databases:\n`{e}`", back, query.message)
         return
     if not dbs:
-        await client.send_message(user_id, "⚠️ No databases found (or all are system DBs).")
+        await _show(client, user_id, "⚠️ No databases found (or all are system DBs).",
+                    back, query.message)
         return
-    await client.send_message(
-        user_id,
-        f"📂 **Pick your database** ({len(dbs)} found):",
-        reply_markup=ui.db_list_menu(dbs))
+    await _show(client, user_id, f"📂 **Pick your database** ({len(dbs)} found):",
+                ui.db_list_menu(dbs), query.message)
 
 
 async def _cb_pick_db(client, query, user, user_id, data, answer):
@@ -619,29 +674,29 @@ async def _cb_pick_db(client, query, user, user_id, data, answer):
     await update_user_fields(user_id, {"db_name": db_name, "col_name": None, "setup_step": "col_name"})
     await answer(f"✅ DB: {db_name}")
     updated = await get_user(user_id)
-    await _send_wizard_step(client, user_id, "col_name", updated)
+    await _send_wizard_step(client, user_id, "col_name", updated, edit=query.message)
 
 
 async def _cb_explore_cols(client, query, user, user_id, data, answer):
     await answer("Loading collections…")
     mongo_uri = user.get("mongo_uri")
     db_name   = user.get("db_name")
+    back = ui.back_button("explore_dbs")
     if not mongo_uri or not db_name:
-        await client.send_message(
-            user_id, "⚠️ Pick your database first.")
+        await _show(client, user_id, "⚠️ Pick your database first.", back, query.message)
         return
     try:
         cols = await list_user_collections(mongo_uri, db_name)
     except Exception as e:
-        await client.send_message(user_id, f"❌ Could not fetch collections:\n`{e}`")
+        await _show(client, user_id, f"❌ Could not fetch collections:\n`{e}`", back, query.message)
         return
     if not cols:
-        await client.send_message(user_id, "⚠️ No collections found in this database.")
+        await _show(client, user_id, "⚠️ No collections found in this database.",
+                    back, query.message)
         return
-    await client.send_message(
-        user_id,
-        f"📜 **Pick the collection** in `{db_name}` ({len(cols)} found):",
-        reply_markup=ui.col_list_menu(cols))
+    await _show(client, user_id,
+                f"📜 **Pick the collection** in `{db_name}` ({len(cols)} found):",
+                ui.col_list_menu(cols), query.message)
 
 
 async def _cb_pick_col(client, query, user, user_id, data, answer):
@@ -651,14 +706,13 @@ async def _cb_pick_col(client, query, user, user_id, data, answer):
         await update_user_fields(user_id, {
             "col_name": col_name, "setup_step": None, "is_configured": True
         })
-        await client.send_message(
-            user_id,
-            f"✅ Source set to `{user.get('db_name')} › {col_name}`.",
-            reply_markup=ui.home_menu(user_id))
+        await _show(client, user_id,
+                    f"✅ Source set to `{user.get('db_name')} › {col_name}`.",
+                    ui.home_menu(user_id), query.message)
     else:
         await update_user_fields(user_id, {"col_name": col_name, "setup_step": "target"})
         updated = await get_user(user_id)
-        await _send_wizard_step(client, user_id, "target", updated)
+        await _send_wizard_step(client, user_id, "target", updated, edit=query.message)
 
 
 async def _cb_speed_settings(client, query, user, user_id, data, answer):
@@ -723,13 +777,13 @@ async def _cb_start_transfer(client, query, user, user_id, data, answer):
         cfg.active_transfers[user_id] = True
         cfg.paused_transfers.pop(user_id, None)
     await answer("Starting…")
-    card_msg = await app.send_message(
-        user_id,
+    card_msg = await _show(
+        app, user_id,
         ui.build_progress_card(
             0, 0, 0.0, 0, ui.TransferState.RUNNING,
             status="Starting the sender bot"),
-        reply_markup=ui.live_controls(ui.TransferState.RUNNING))
-    cfg.progress_msg_ids[user_id] = card_msg.id
+        ui.live_controls(ui.TransferState.RUNNING), query.message)
+    cfg.progress_msg_ids[user_id] = card_msg.id     # this message becomes the live card
     _track_task(_launch_transfer(user), user_id, "transfer")
 
 
@@ -847,6 +901,9 @@ async def _cb_monitor_start(client, query, user, user_id, data, answer):
     busy = _blocking_operation(user_id)
     if busy:
         return await answer(f"⚠️ Stop {busy} first.", alert=True)
+    card = await _show(app, user_id, ui.build_monitor_card(_MONITOR_START, "starting"),
+                       ui.monitor_status_controls("starting", user_id), query.message)
+    cfg.monitor_msg_ids[user_id] = card.id     # this message becomes the live card
     _track_task(_launch_monitor(user), user_id, "monitor")
     await _remember_monitor(user_id, True)
     await answer("Turning on live sync…")
@@ -867,6 +924,9 @@ async def _cb_prescan_channel(client, query, user, user_id, data, answer):
     busy = _blocking_operation(user_id)
     if busy:
         return await answer(f"⚠️ Stop {busy} first.", alert=True)
+    card = await _show(app, user_id, ui.build_prescan_card(_PRESCAN_START),
+                       ui.prescan_controls("running"), query.message)
+    cfg.prescan_msg_ids[user_id] = card.id     # this message becomes the live card
     _track_task(_launch_prescan(user), user_id, "prescan")
     await answer("Checking the channel…")
 
@@ -911,13 +971,11 @@ async def _cb_xfer_resume(client, query, user, user_id, data, answer):
             await answer("Continuing where it stopped…", alert=True)
             cfg.logger.info(
                 f"[SYSTEM] ▶️ User chose Continue — resuming from saved cursor  user={owner_id}")
+            card = await _show(app, owner_id, ui.build_progress_card(
+                0, 0, 0.0, 0, ui.TransferState.RUNNING, status="Continuing where it stopped"),
+                ui.live_controls(ui.TransferState.RUNNING), query.message)
+            cfg.progress_msg_ids[owner_id] = card.id
             _track_task(_launch_transfer(target_user), owner_id, "transfer")
-            try:
-                await query.message.edit_text(
-                    "▶ **Continuing where it stopped…**",
-                    reply_markup=None)
-            except Exception:
-                pass
 
         elif action == "fresh":
             await answer("Starting from the beginning (no repeats)…", alert=True)
@@ -931,13 +989,12 @@ async def _cb_xfer_resume(client, query, user, user_id, data, answer):
                     f"[SYSTEM] 🔄 User chose Start Fresh — cursor reset  user={owner_id}")
             except Exception as e:
                 cfg.logger.error(f"[SYSTEM] Failed to reset cursor  user={owner_id}  err={e}")
+            card = await _show(app, owner_id, ui.build_progress_card(
+                0, 0, 0.0, 0, ui.TransferState.RUNNING,
+                status="Starting from the beginning. Files already sent are skipped."),
+                ui.live_controls(ui.TransferState.RUNNING), query.message)
+            cfg.progress_msg_ids[owner_id] = card.id
             _track_task(_launch_transfer(target_user), owner_id, "transfer")
-            try:
-                await query.message.edit_text(
-                    "↩ **Starting from the beginning.** Files already sent are skipped.",
-                    reply_markup=None)
-            except Exception:
-                pass
 
         else:
             await answer("❌ Unknown action.", alert=True)
@@ -974,8 +1031,8 @@ async def _cb_setup_confirm_reset(client, query, user, user_id, data, answer):
     await answer()
     await reset_user_config(user_id)
     fresh_user = await get_user(user_id)
-    await query.message.edit_text("🔧 **Settings cleared.** Let's set up again.")
-    await _send_wizard_step(client, user_id, "api_id", fresh_user)
+    await _send_wizard_step(client, user_id, "api_id", fresh_user, edit=query.message,
+                            lead="🔧 **Settings cleared.** Let's set up again.\n\n")
 
 
 async def _cb_help_page(client, query, user, user_id, data, answer):
@@ -984,6 +1041,29 @@ async def _cb_help_page(client, query, user, user_id, data, answer):
         ui.HELP_PAGES[data],
         reply_markup=ui.help_nav(data),
         disable_web_page_preview=True)
+
+
+async def _cb_show_live(client, query, user, user_id, data, answer):
+    """Turn this message back into the running job's live card."""
+    msg = query.message
+    if cfg.active_transfers.get(user_id):
+        cfg.progress_msg_ids[user_id] = msg.id
+        state = (ui.TransferState.PAUSED if cfg.paused_transfers.get(user_id)
+                 else ui.TransferState.RUNNING)
+        text = ui.build_progress_snapshot_card(cfg.transfer_progress.get(user_id, {}), state)
+        markup = ui.live_controls(state)
+    elif cfg.active_monitors.get(user_id) or _task_running(user_id, "monitor"):
+        cfg.monitor_msg_ids[user_id] = msg.id
+        text = ui.build_monitor_card(cfg.monitor_progress.get(user_id, _MONITOR_START), "running")
+        markup = ui.monitor_status_controls("running", user_id)
+    elif _task_running(user_id, "prescan"):
+        cfg.prescan_msg_ids[user_id] = msg.id
+        text = ui.build_prescan_card(cfg.prescan_progress.get(user_id, _PRESCAN_START))
+        markup = ui.prescan_controls("running")
+    else:
+        return await _cb_go_home(client, query, user, user_id, data, answer)
+    await answer()
+    await _show(client, user_id, text, markup, msg)
 
 
 async def _cb_unknown(client, query, user, user_id, data, answer):
@@ -1022,7 +1102,19 @@ _CB_EXACT_HANDLERS = {
     ui.CB_RESET_YES:       _cb_reset_offset_yes,
     ui.CB_WIPE_AGAIN:      _cb_wipe_again,
     ui.CB_SETUP_ASK:       _cb_setup_ask,
+    ui.CB_SHOW_LIVE:       _cb_show_live,
 }
+
+# Buttons that act on a running job. Any other button moves the user to another
+# screen, so a live card it was tapped on is detached (the job stops editing it).
+_LIVE_ACTIONS = {"ctrl_pause", "ctrl_resume", "ctrl_stop", "monitor_stop", "monitor_start",
+                 "prescan_stop", "prescan_channel", "start_transfer", ui.CB_SHOW_LIVE}
+
+
+def _detach_card(user_id: int, msg_id) -> None:
+    for cards in (cfg.progress_msg_ids, cfg.monitor_msg_ids, cfg.prescan_msg_ids):
+        if msg_id and cards.get(user_id) == msg_id:
+            cards[user_id] = cfg.CARD_DETACHED
 
 _CB_PREFIX_HANDLERS = [
     ("pick_db:", _cb_pick_db),
@@ -1055,6 +1147,8 @@ async def _cb_handler_inner(client: Client, query: CallbackQuery) -> None:
         except Exception: pass
 
     handler = _resolve_cb_handler(data)
+    if data not in _LIVE_ACTIONS and not data.startswith("xfer_resume:"):
+        _detach_card(user_id, getattr(query.message, "id", None))
     await handler(client, query, user, user_id, data, answer)
 
 
@@ -1130,7 +1224,9 @@ def _get_launch_lock(user_id: int) -> asyncio.Lock:
 
 
 # ── Internal launchers ────────────────────────────────────────────────────────
-async def _launch_transfer(user: dict) -> None:
+async def _launch_transfer(user: dict, then_monitor: bool = False) -> None:
+    """Run a transfer. `then_monitor`: live sync was on before a restart cut this
+    transfer off, so turn it back on once the transfer finishes."""
     user_id = user["_id"]
     try:
         worker  = await get_or_start_worker(user)
@@ -1138,6 +1234,11 @@ async def _launch_transfer(user: dict) -> None:
         state_db = await _get_state_db(user)
         await init_user_db(state_db)
         await run_transfer(worker, app, user, source_db, state_db)
+        if then_monitor and not cfg.shutting_down:
+            state = await load_state(state_db)
+            if not state.get("running") and not state.get("last_id") and not state.get("offset"):
+                cfg.logger.info(f"[BOOT] Transfer finished — turning live sync back on  user={user_id}")
+                _track_task(_launch_monitor(user), user_id, "monitor")
     except Exception as e:
         cfg.logger.exception(f"[MAIN] Transfer launch error  user={user_id}  err={e}")
         cfg.active_transfers.pop(user_id, None)
@@ -1174,16 +1275,10 @@ async def _launch_transfer(user: dict) -> None:
 async def _launch_monitor(user: dict) -> None:
     user_id = user["_id"]
     try:
-        if not cfg.monitor_msg_ids.get(user_id):
-            initial = {
-                "status": "Connecting to databases",
-                "sent": 0,
-                "failed": 0,
-                "elapsed": 0.0,
-            }
+        if user_id not in cfg.monitor_msg_ids:
             card = await app.send_message(
                 user_id,
-                ui.build_monitor_card(initial, "starting"),
+                ui.build_monitor_card(_MONITOR_START, "starting"),
                 reply_markup=ui.monitor_status_controls("starting", user_id),
             )
             cfg.monitor_msg_ids[user_id] = card.id
@@ -1191,6 +1286,11 @@ async def _launch_monitor(user: dict) -> None:
         source_db = await _get_user_db(user)
         state_db = await _get_state_db(user)
         await init_user_db(state_db)
+        if cfg.monitor_msg_ids.get(user_id):
+            try:   # a restart edits this card instead of posting a new one
+                await set_monitor_card(state_db, cfg.monitor_msg_ids[user_id])
+            except Exception as e:
+                cfg.logger.warning(f"[MON] Could not save the card id  user={user_id}  err={e}")
         await run_monitor(worker, app, user, source_db, state_db)
     except asyncio.CancelledError:
         msg_id = cfg.monitor_msg_ids.get(user_id)
@@ -1236,7 +1336,7 @@ async def _launch_prescan(user: dict) -> None:
     try:
         # Publish a durable card before database setup so every potentially
         # slow phase is visible to the Telegram user.
-        if not cfg.prescan_msg_ids.get(user_id):
+        if user_id not in cfg.prescan_msg_ids:
             initial = {
                 "phase": "Connecting to databases",
                 "step": 0,
@@ -1392,11 +1492,18 @@ async def _boot_auto_resume() -> None:
         try:
             state_db = await _get_state_db(user)
             state = await load_state(state_db)
+            if state.get("running"):
+                if await _auto_resume_transfer(user, state, state_db):
+                    await asyncio.sleep(1)
+                    continue
             if not state.get("last_id") and not state.get("offset"):
                 if user.get("monitor_on"):
                     # Live sync was on before the restart: turn it back on. It
                     # resumes from its saved checkpoint, so the downtime is covered.
                     cfg.logger.info(f"[BOOT] Turning live sync back on  user={user_id}")
+                    card = await load_monitor_card(state_db)
+                    if card:
+                        cfg.monitor_msg_ids[user_id] = card   # edit the old card, no new message
                     _track_task(_launch_monitor(user), user_id, "monitor")
                     await asyncio.sleep(1)
                 continue
@@ -1419,6 +1526,44 @@ async def _boot_auto_resume() -> None:
         cfg.logger.info(f"[BOOT] {prompted} user(s) prompted for resume decision ⚡")
     else:
         cfg.logger.info("[BOOT] No unfinished transfers detected — clean boot")
+
+
+_MAX_AUTO_RESUMES = 3   # restarts in a row with no file sent before asking the user
+
+
+async def _auto_resume_transfer(user: dict, state: dict, state_db) -> bool:
+    """Carry on a transfer that a restart cut off. Returns False when the user
+    should be asked instead (it kept getting cut off without sending anything)."""
+    user_id = user["_id"]
+    tries = int(state.get("auto_resumes") or 0) + 1
+    if tries > _MAX_AUTO_RESUMES:
+        cfg.logger.warning(f"[BOOT] Transfer cut off {tries - 1} times without progress — asking  user={user_id}")
+        await set_transfer_marker(state_db, running=False, auto_resumes=0)
+        return False
+    await set_transfer_marker(state_db, auto_resumes=tries)
+    async with _get_launch_lock(user_id):
+        if cfg.active_transfers.get(user_id):
+            return True
+        cfg.active_transfers[user_id] = True
+        cfg.paused_transfers.pop(user_id, None)
+    text = ui.build_progress_card(
+        0, 0, 0.0, 0, ui.TransferState.RUNNING,
+        status="The bot restarted. Carrying on where it stopped.")
+    markup = ui.live_controls(ui.TransferState.RUNNING)
+    card_id = None
+    if state.get("card_msg_id"):
+        try:   # reuse the old card so the chat does not fill up after restarts
+            await app.edit_message_text(user_id, state["card_msg_id"], text, reply_markup=markup)
+            card_id = state["card_msg_id"]
+        except Exception as e:
+            cfg.logger.info(f"[BOOT] Old transfer card not editable, posting a new one  err={e}")
+    if card_id is None:
+        card_id = (await app.send_message(user_id, text, reply_markup=markup)).id
+    cfg.progress_msg_ids[user_id] = card_id
+    cfg.logger.info(f"[BOOT] Resuming a transfer cut off by a restart (try {tries})  user={user_id}")
+    _track_task(_launch_transfer(user, then_monitor=bool(user.get("monitor_on"))),
+                user_id, "transfer")
+    return True
 
 
 async def _cleanup_legacy_runtime_storage() -> None:
@@ -1503,7 +1648,22 @@ async def _run_main() -> None:
     await idle()
 
 
+_SHUTDOWN_GRACE = 8.0   # seconds a transfer gets to finish its current album
+
+
 async def _shutdown() -> None:
+    # Ask transfers to stop at the next album boundary (send + ledger complete),
+    # so a restart never leaves a posted album unrecorded. They keep their
+    # running marker and resume on the next start.
+    cfg.shutting_down = True
+    transfers = [t for k, t in cfg.active_tasks.items()
+                 if k.startswith("transfer:") and not t.done()]
+    for uid in list(cfg.active_transfers):
+        cfg.active_transfers.pop(uid, None)
+        cfg.paused_transfers.pop(uid, None)
+    if transfers:
+        cfg.logger.info(f"Shutting down — letting {len(transfers)} transfer(s) finish their album")
+        await asyncio.wait(transfers, timeout=_SHUTDOWN_GRACE)
     cfg.logger.info(
         f"Shutting down — cancelling {len(cfg.active_tasks)} tracked background task(s)")
     pending = list(cfg.active_tasks.values())

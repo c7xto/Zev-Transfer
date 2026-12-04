@@ -32,6 +32,7 @@ CB_ADVANCED   = "advanced_menu"
 CB_RESET_YES  = "reset_offset_yes"
 CB_WIPE_AGAIN = "wipe_again"
 CB_SETUP_ASK  = "setup_ask"
+CB_SHOW_LIVE  = "show_live"     # turn this message back into the running job's live card
 
 _SMALL_CAPS = dict(zip("abcdefghijklmnopqrstuvwxyz", "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀsᴛᴜᴠᴡxʏᴢ"))
 
@@ -117,6 +118,7 @@ _TRANSFER_HEADERS = {
     "stopped": ("⏹", "Stopped — your place is saved"),
     "done":    ("✅", "Done"),
     "failed":  ("❌", "Stopped by a problem"),
+    "restarting": ("♻️", "Paused for a bot restart"),
 }
 
 
@@ -306,7 +308,8 @@ def home_menu(user_id: int) -> InlineKeyboardMarkup:
         [_btn("❓ Help", "help_1", NAV), InlineKeyboardButton("✉️ Contact", url=CONTACT_URL)],
     ]
     if busy:
-        rows.append([_btn("⏹ Stop everything", "ctrl_stop", RED)])
+        rows.append([_btn("📊 Show progress", CB_SHOW_LIVE, NAV),
+                     _btn("⏹ Stop everything", "ctrl_stop", RED)])
     if user_id == cfg.HOST_ADMIN_ID:
         rows.append([_btn("🛠 Admin", "admin_panel", NAV)])
     return InlineKeyboardMarkup(rows)
@@ -356,7 +359,7 @@ def live_controls(state: TransferState | str) -> InlineKeyboardMarkup:
     if state == "paused":
         return InlineKeyboardMarkup([[
             _btn("▶ Resume", "ctrl_resume", GO), _btn("⏹ Stop", "ctrl_stop", RED)]])
-    if state in ("stopped", "done", "failed"):
+    if state in ("stopped", "done", "failed", "restarting"):
         return InlineKeyboardMarkup([[_btn("🏠 Home", "go_home", NAV)]])
     return InlineKeyboardMarkup([[
         _btn("⏸ Pause", "ctrl_pause", NAV), _btn("⏹ Stop", "ctrl_stop", RED)]])

@@ -49,11 +49,29 @@ async def save_state(db, last_id=None, *, offset: int | None = None,
         upsert=True)
 
 
+async def set_transfer_marker(db, **fields) -> None:
+    """Record whether a transfer is running (running, card_msg_id, auto_resumes),
+    so a restart can tell an interrupted transfer from one the user stopped."""
+    await _col_state(db).update_one(
+        {"_id": "transfer_state"}, {"$set": fields}, upsert=True)
+
+
 async def clear_state(db) -> None:
     await _col_state(db).update_one(
         {"_id": "transfer_state"},
         {"$set": {"last_id": None, "offset": 0, "mode": None}},
         upsert=True)
+
+
+async def set_monitor_card(db, msg_id) -> None:
+    """Remember the live sync card, so a restart edits it instead of posting a new one."""
+    await _col_state(db).update_one(
+        {"_id": "monitor_state"}, {"$set": {"card_msg_id": msg_id}}, upsert=True)
+
+
+async def load_monitor_card(db):
+    doc = await _col_state(db).find_one({"_id": "monitor_state"}, {"card_msg_id": 1})
+    return doc.get("card_msg_id") if doc else None
 
 
 async def load_monitor_resume_token(db):
