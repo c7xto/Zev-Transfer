@@ -18,7 +18,8 @@
 - **Sends missing files.** It reads the saved Telegram file IDs in your collection and posts each file to your channel.
 - **Never posts twice.** Every sent file is recorded, so a restart or a second run skips what is already there.
 - **Live sync.** It watches the database and posts new files as soon as they are added.
-- **Picks up where it stopped.** After a crash or restart, it offers to continue from the saved position.
+- **Survives restarts.** A transfer that a restart cuts off carries on by itself from the saved position.
+- **One tidy message.** Buttons update the same message instead of sending a new one each time.
 - **Handles Telegram limits.** When Telegram says "wait", it waits and then carries on, and the file is not lost.
 - **Reads, never re-uploads.** It works with file IDs only. Nothing is downloaded and no server storage is used.
 - **Simple screens.** One home screen, five commands, coloured buttons, and a confirmation before anything is erased.
@@ -108,6 +109,19 @@ docker run --env-file .env zev-transfer
 | Run setup again | Clears the settings and asks again. Your sent history is kept |
 
 Speed: **Safe** (5.5 s), **Normal** (3.5 s) or **Fast** (2.5 s) between sends. Fast makes Telegram ask the bot to wait more often.
+
+## After a restart
+
+The bot remembers what it was doing, so a server restart or crash does not lose your place.
+
+| Before the restart | After the restart |
+|---|---|
+| A transfer was running | It carries on by itself from where it stopped |
+| You paused it | It stays paused, and the bot asks if you want to continue |
+| You stopped it | It stays stopped. Your place is still saved |
+| Live sync was on | Live sync turns back on, after the transfer finishes if one was running. If the bot asked you instead, turn live sync on yourself |
+
+The bot carries on by itself up to 3 times. If those 3 tries send nothing, it asks you on the next restart instead.
 
 ## Common problems
 
